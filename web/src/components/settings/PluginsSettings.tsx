@@ -36,8 +36,6 @@ interface Props {
   onOpenPlugin: (plugin: PluginView) => void;
   /** Leaves a plugin's page for the list. */
   onClosePlugin: () => void;
-  /** A plugin was turned on or off, updated, installed or removed, which changes the settings there are. */
-  onPluginsChanged?: () => void;
   /** The open plugin's settings rows; null when it has none to show. Unset, its page leaves the section out. */
   renderSettings?: (pluginId: string) => ReactNode;
 }
@@ -51,10 +49,9 @@ export function PluginsSettings({
   pluginId,
   onOpenPlugin,
   onClosePlugin,
-  onPluginsChanged,
   renderSettings,
 }: Props) {
-  const { data, setData, error, setError, reload } = list;
+  const { data, setData, error, setError, reload, readTicket } = list;
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<"installed" | "marketplace">(
     initialMarketplaceFilter && !readOnly ? "marketplace" : "installed",
@@ -120,11 +117,11 @@ export function PluginsSettings({
   const onToggle = async (plugin: PluginView, enabled: boolean) => {
     setBusy(true);
     setError(null);
+    const before = readTicket();
     try {
       const result = await setPluginEnabled(plugin.id, enabled);
       if (result.kind === "ok") {
-        setData(result.data);
-        onPluginsChanged?.();
+        if (!setData(result.data, before)) void reload();
       } else {
         setError(result.message);
       }
@@ -133,15 +130,7 @@ export function PluginsSettings({
     }
   };
 
-  const checkUpdates = () => {
-    const before = data?.plugins ?? [];
-    return updates.check(before, async () => {
-      const next = await reload();
-      const loaded = new Set(before.filter((p) => !p.withdrawn).map((p) => p.id));
-      // A withdrawn plugin's settings go away.
-      if (next?.plugins.some((p) => p.withdrawn && loaded.has(p.id))) onPluginsChanged?.();
-    });
-  };
+  const checkUpdates = () => updates.check(data?.plugins ?? [], reload);
 
   const onConfirmUninstall = async () => {
     if (!confirmUninstall) return;
@@ -202,7 +191,7 @@ export function PluginsSettings({
           toggleBusy={busy}
           updating={updates.updatingId === opened.id}
           checking={updates.checking}
-          settings={renderSettings?.(opened.id)}
+          settings={opened.withdrawn ? undefined : renderSettings?.(opened.id)}
           onToggle={(enabled) => requestToggle(opened, enabled)}
           onCheckUpdate={() => void checkUpdates()}
           onUpdate={() => void updates.preview(opened)}
@@ -417,7 +406,6 @@ export function PluginsSettings({
           title={job.title}
           onClose={() => {
             setJob(null);
-            onPluginsChanged?.();
             void reload().then((next) => {
               // An uninstalled plugin's page has nothing left to show.
               const gone = opened && next && !next.plugins.some((p) => p.id === opened.id);
