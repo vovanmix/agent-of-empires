@@ -769,19 +769,7 @@ pub(crate) async fn trigger_resume_observing(
     {
         return Ok(ResumeTrigger::NotFound);
     }
-    // Unknown turn state defers the wake: replacing the worker without closing an
-    // orphaned turn would leave the session Running.
-    let Some(orphaned_turn) = query_flushed(
-        &service.acp_supervisor,
-        &service.acp_event_store,
-        id,
-        "open turn",
-        |s, id| s.has_open_turn(id),
-    )
-    .await
-    .flatten() else {
-        return Err(SupervisorError::EventStoreUnavailable(id.to_string()));
-    };
+    let orphaned_turn = probe_orphaned_turn(service, id).await?;
     let has_stored_id = service
         .instances
         .read()
@@ -804,11 +792,68 @@ pub(crate) async fn trigger_resume_observing(
     let Some(target) = resume_target_for_session(service, id).await else {
         return Ok(ResumeTrigger::NotFound);
     };
+    spawn_reserved_resume(service, origin, reservation, Some((target, orphaned_turn)));
+    Ok(ResumeTrigger::Started)
+}
+
+/// Detach an already admitted Start without giving up its capacity or stop authority.
+/// The caller pins the admitted native generation before releasing its guards.
+pub(crate) fn launch_reserved_resume_background(
+    service: &Arc<SessionService>,
+    origin: LaunchOrigin,
+    reservation: ResumeReservation,
+) {
+    spawn_reserved_resume(service, origin, reservation, None);
+}
+
+async fn probe_orphaned_turn(service: &SessionService, id: &str) -> Result<bool, SupervisorError> {
+    // Unknown turn state defers the wake: replacing the worker without closing an
+    // orphaned turn would leave the session Running.
+    query_flushed(
+        &service.acp_supervisor,
+        &service.acp_event_store,
+        id,
+        "open turn",
+        |s, id| s.has_open_turn(id),
+    )
+    .await
+    .flatten()
+    .ok_or_else(|| SupervisorError::EventStoreUnavailable(id.to_string()))
+}
+
+fn spawn_reserved_resume(
+    service: &Arc<SessionService>,
+    origin: LaunchOrigin,
+    reservation: ResumeReservation,
+    observed: Option<(ResumeTarget, bool)>,
+) {
     let service = Arc::clone(service);
     crate::task_util::spawn_supervised(
         "acp.prompt_wake_resume",
         crate::task_util::PanicPolicy::Log,
         async move {
+            let (target, orphaned_turn) = match observed {
+                Some(observed) => observed,
+                None => {
+                    let id = reservation.lease().session_id();
+                    let Some(target) = resume_target_for_session(&service, id).await else {
+                        return;
+                    };
+                    if reservation.expected_lifecycle_generation
+                        != Some(target.lifecycle_generation)
+                    {
+                        return;
+                    }
+                    let orphaned_turn = match probe_orphaned_turn(&service, id).await {
+                        Ok(open) => open,
+                        Err(error) => {
+                            tracing::warn!(target: "acp.supervisor", session = %id, %error, "admitted resume could not inspect the previous turn");
+                            return;
+                        }
+                    };
+                    (target, orphaned_turn)
+                }
+            };
             // Close a turn a dead worker left open before a new prompt lands (#3686).
             if orphaned_turn {
                 service
@@ -829,7 +874,6 @@ pub(crate) async fn trigger_resume_observing(
             }
         },
     );
-    Ok(ResumeTrigger::Started)
 }
 
 /// Mark adopted, build-stale workers for respawn before retiring them once their turn drains.

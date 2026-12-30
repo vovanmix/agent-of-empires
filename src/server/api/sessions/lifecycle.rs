@@ -5049,9 +5049,10 @@ async fn prepare_agent_session_inner(
     // Failover is excluded: the reaper never picks a stopped or dormant row, so one found here
     // is an owner stop that automatic work must not consume.
     let mut pending_resume = None;
+    let mut start_resume = None;
     if instance.is_structured() && matches!(restart_origin, RestartOrigin::Explicit) {
         let approve_initial_launch = restart.is_none() && preparation == AgentPreparation::Start;
-        (instance, pending_resume) = match begin_structured_resume(
+        (instance, pending_resume, start_resume) = match begin_structured_resume(
             &state,
             instance,
             restart.clone(),
@@ -5060,9 +5061,12 @@ async fn prepare_agent_session_inner(
         )
         .await
         {
-            Ok((row, pending, _)) => (row, pending),
+            Ok(resumed) => resumed,
             Err(response) => return response,
         };
+        if let Some(reservation) = &mut start_resume {
+            reservation.expected_lifecycle_generation = Some(instance.lifecycle_generation);
+        }
     }
     let structured = instance.is_structured();
     if structured && restart.is_some() {
@@ -5376,6 +5380,7 @@ async fn prepare_agent_session_inner(
             }
         }
         let mut restart_before = None;
+        let mut initial_plugins = None;
         let mut started = if let (Some(body), Some(target_native)) =
             (&worker_restart, target_native)
         {
@@ -5595,15 +5600,33 @@ async fn prepare_agent_session_inner(
                     revival = target;
                 }
                 crate::session::config::enforce_sandbox(row.is_sandboxed())?;
-                if !explicit_start {
-                    // Refused before the reservation, so the row stays as it is.
-                    crate::session::initial_launch::check(&row.id, row.lifecycle_generation, None)?;
-                }
-                let generation = row.try_acquire_lifecycle_reservation(
-                    LifecycleOperation::Launch,
-                    Instance::LIFECYCLE_RESERVATION_TTL,
-                    now,
-                )?;
+                let generation = if explicit_start {
+                    row.try_acquire_lifecycle_reservation(
+                        LifecycleOperation::Launch,
+                        Instance::LIFECYCLE_RESERVATION_TTL,
+                        now,
+                    )?
+                } else {
+                    // Reconstitute the accepted snapshot before reserving, so a refusal leaves
+                    // the row alone. Carry only the generation to the new admission.
+                    crate::server::session_spawn::bind_initial_plugins_for_launch(
+                        row,
+                        worker_state.runtime.epoch(),
+                    )?;
+                    initial_plugins = row.has_initial_plugins().then(|| row.launch_plugins());
+                    crate::session::initial_launch::with_resume(
+                        &instance.id,
+                        row.lifecycle_generation,
+                        || {
+                            let generation = row.try_acquire_lifecycle_reservation(
+                                LifecycleOperation::Launch,
+                                Instance::LIFECYCLE_RESERVATION_TTL,
+                                now,
+                            )?;
+                            Ok((generation, generation))
+                        },
+                    )?
+                };
                 row.idle_dormant_since = None;
                 row.set_idle_entry(None);
                 row.last_error.clear();
@@ -5670,7 +5693,10 @@ async fn prepare_agent_session_inner(
                 launch_hook_gate::Stage::BeforeSandboxRetirement,
             ));
         }
-        if explicit_start {
+        // The reused runtime fields can carry an older launch snapshot.
+        if let Some(plugins) = initial_plugins {
+            started.bind_initial_plugins(plugins);
+        } else if explicit_start || worker_restart.is_none() {
             started.clear_initial_plugins();
         }
         let reservation = match started.prepare_reserved_launch_hooks(
@@ -6312,7 +6338,15 @@ async fn prepare_agent_session_inner(
         }
     } else {
         if structured {
-            state.acp_supervisor.request_respawn(&id);
+            if let Some(reservation) = start_resume {
+                crate::server::acp_reconciler::launch_reserved_resume_background(
+                    &state.session_service,
+                    crate::server::sandbox_login::LaunchOrigin::Interactive,
+                    reservation,
+                );
+            } else {
+                state.acp_supervisor.request_respawn(&id);
+            }
         }
         if outcome.is_some() || structured {
             tracing::info!(target: "session.start", session = %id, ?outcome, "session started");
@@ -6430,7 +6464,17 @@ mod restart_reason_tests {
     }
 }
 
-/// Holds one session's restart at a named point, so a test can run another operation there.
+#[cfg(test)]
+pub(crate) fn arm_after_agent_preparation_for_test(
+    id: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    launch_hook_gate::arm(id, launch_hook_gate::Stage::BeforeHooks)
+}
+
+/// Holds one session's launch at a named point, so a test can run another operation there.
 #[cfg(test)]
 pub(super) mod launch_hook_gate {
     #[derive(Clone, Copy, PartialEq, Eq)]

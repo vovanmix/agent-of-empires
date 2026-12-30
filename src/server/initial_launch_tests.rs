@@ -666,9 +666,39 @@ async fn initial_launch_capacity_refusal_preserves_approval_until_an_admitted_ex
         }
         assert_eq!(initial_launch::pending(&id).unwrap().unwrap(), accepted);
         assert!(launches.lock().unwrap().is_empty());
-        // Admission succeeds; only the intentionally failing fixture launch can fail now.
-        start_action(&state, &id, action).await;
-        tick.run(&state).await;
+        let admitted_epoch = if matches!(action, StartAction::Start) {
+            // Native Start must hold the original capacity lease through validation and
+            // launch with it, without a reconciler tick or a second admission.
+            let (prepared, release) =
+                super::api::sessions::arm_after_agent_preparation_for_test(&id);
+            let starting = tokio::spawn({
+                let state = state.clone();
+                let id = id.clone();
+                async move { start_action(&state, &id, action).await.status() }
+            });
+            tokio::time::timeout(DEADLINE, prepared)
+                .await
+                .unwrap()
+                .unwrap();
+            let epoch = state
+                .acp_supervisor
+                .test_current_lease(&id)
+                .map(|lease| lease.epoch());
+            release.send(()).unwrap();
+            let status = tokio::time::timeout(DEADLINE, starting)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                status.is_success(),
+                "native Start admission failed: {status}"
+            );
+            Some(epoch.expect("native Start must still own its admission after validation"))
+        } else {
+            start_action(&state, &id, action).await;
+            tick.run(&state).await;
+            None
+        };
         until(|| async { !launches.lock().unwrap().is_empty() }).await;
         until(|| async {
             state.acp_supervisor.worker_state(&id).await == crate::daemon::AcpWorkerState::Absent
@@ -678,7 +708,16 @@ async fn initial_launch_capacity_refusal_preserves_approval_until_an_admitted_ex
             initial_launch::pending(&id).unwrap().is_none(),
             "{action:?}"
         );
-        for launch in launches.lock().unwrap().iter() {
+        let launches = launches.lock().unwrap();
+        if let Some(epoch) = admitted_epoch {
+            // One admission: the proxied attempt and its neutral boot share Start's lease.
+            let attempts: Vec<_> = launches
+                .iter()
+                .map(|launch| (launch.generation, launch.proxy.is_some()))
+                .collect();
+            assert_eq!(attempts, [(epoch, true), (epoch, false)]);
+        }
+        for launch in launches.iter() {
             assert_eq!(
                 launch
                     .spec
@@ -841,6 +880,74 @@ async fn initial_launch_unchanged_prompt_resume_keeps_binding_and_unbound_resume
                 Some(if bound { "A" } else { "B" }),
             );
         }
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn initial_launch_terminal_ensure_preserves_unchanged_binding_and_refuses_changed_setup() {
+    for (bound, changed) in [(true, false), (true, true), (false, true)] {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::plugin::ReloadRegistryOnDrop;
+        let _tools = install_tools(home.path());
+        install_version("A");
+        let (state, launches) = state().await;
+        let project = tempfile::tempdir().unwrap();
+        let mut body = request(&state, project.path(), Mode::Terminal);
+        body["cli"] = json!({});
+        body["idempotency_key"] = json!("terminal-ensure");
+        let (status, _, body) = create(&state, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap().to_owned();
+        support::drain_runtime_work_for_test(&state).await;
+        let accepted = initial_launch::pending(&id).unwrap().unwrap();
+        let created = disk_row(&id);
+        assert!(!created.is_structured());
+        assert_eq!(created.status, Status::Stopped);
+        assert_eq!(created.lifecycle_generation, accepted.generation);
+        let accepted_prompt = prompt(&created);
+        assert!(terminal_births(home.path()).is_empty());
+        if !bound {
+            initial_launch::complete(&id, accepted.generation).unwrap();
+        }
+        if changed {
+            install_version("B");
+        }
+        let ensured = Box::pin(super::api::ensure_session(
+            State(state.clone()),
+            axum::extract::Path(id.clone()),
+            Ok(None),
+        ))
+        .await
+        .into_response();
+        assert!(!ensured.status().is_success(), "fixture spawn must fail");
+        support::drain_runtime_work_for_test(&state).await;
+        let stored = disk_row(&id);
+        assert_eq!(prompt(&stored), accepted_prompt);
+        if bound && changed {
+            assert_eq!(ensured.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                ensured.headers()[crate::daemon::ERROR_CODE_HEADER],
+                "plugins_changed"
+            );
+            assert_eq!(initial_launch::pending(&id).unwrap().unwrap(), accepted);
+            assert_eq!(stored.lifecycle_generation, accepted.generation);
+            assert!(terminal_births(home.path()).is_empty());
+        } else {
+            assert!(stored.lifecycle_generation > accepted.generation);
+            assert!(
+                !terminal_births(home.path()).is_empty(),
+                "unchanged/unbound Ensure must reach the intercepted process birth"
+            );
+            if bound {
+                let pending = initial_launch::pending(&id).unwrap().unwrap();
+                assert_eq!(pending.acceptance, accepted.acceptance);
+                assert_eq!(pending.generation, stored.lifecycle_generation);
+            } else {
+                assert!(initial_launch::pending(&id).unwrap().is_none());
+            }
+        }
+        assert!(launches.lock().unwrap().is_empty());
     }
 }
 

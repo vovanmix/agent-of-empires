@@ -673,6 +673,17 @@ impl Drop for TerminalHandoff {
 }
 
 fn handoff_unavailable(error: &anyhow::Error) -> Response {
+    if let Some(refusal) = error.downcast_ref::<crate::session::initial_launch::Refused>() {
+        let code = match refusal {
+            crate::session::initial_launch::Refused::ChangedSetup => {
+                crate::daemon::ApiErrorCode::PluginsChanged
+            }
+            crate::session::initial_launch::Refused::Unreadable { .. } => {
+                crate::daemon::ApiErrorCode::StartFailed
+            }
+        };
+        return crate::server::api::api_error_with_code_header(code, refusal.to_string());
+    }
     if let Some(refusal) = error.downcast_ref::<crate::session::UnreceiptedTerminalPane>() {
         return (StatusCode::CONFLICT, refusal.to_string()).into_response();
     }
@@ -1165,6 +1176,7 @@ fn handoff_key(row: &Instance) -> anyhow::Result<HandoffKey> {
 fn claim_handoff_in(
     mut owner: TerminalHandoff,
     expected: HandoffKey,
+    epoch: &str,
 ) -> anyhow::Result<TerminalHandoff> {
     use crate::session::{LifecycleOperation, LifecycleReservation, LifecycleReservationError};
     let profile = owner.store().storage().profile().to_owned();
@@ -1184,26 +1196,62 @@ fn claim_handoff_in(
             .iter_mut()
             .find(|row| row.id == id)
             .ok_or(crate::session::SessionGone)?;
-        matching_handoff(row, &profile, identity, expected)?;
-        let generation = row
-            .lifecycle_generation
-            .checked_add(1)
-            .ok_or(LifecycleReservationError::GenerationOverflow)?;
-        row.lifecycle_generation = generation;
-        row.lifecycle_reservation = Some(LifecycleReservation {
-            op: LifecycleOperation::Launch,
-            generation,
-            at: crate::time::Timestamp::now(),
-            owner: None,
-        });
-        row.terminal_handoff
-            .as_mut()
-            .expect("validated handoff")
-            .generation = generation;
-        Ok(HandoffKey {
-            id: expected.id,
-            generation,
-        })
+        let intent = matching_handoff(row, &profile, identity, expected)?;
+        let can_settle_without_launch = intent.launch.is_none()
+            && matches!(
+                intent.stage,
+                HandoffStage::RetirementPending | HandoffStage::TerminalCommitOwed
+            );
+        let claim = |row: &mut Instance| -> anyhow::Result<(HandoffKey, u64)> {
+            let generation = row
+                .lifecycle_generation
+                .checked_add(1)
+                .ok_or(LifecycleReservationError::GenerationOverflow)?;
+            row.lifecycle_generation = generation;
+            row.lifecycle_reservation = Some(LifecycleReservation {
+                op: LifecycleOperation::Launch,
+                generation,
+                at: crate::time::Timestamp::now(),
+                owner: None,
+            });
+            row.terminal_handoff
+                .as_mut()
+                .expect("validated handoff")
+                .generation = generation;
+            Ok((
+                HandoffKey {
+                    id: expected.id,
+                    generation,
+                },
+                generation,
+            ))
+        };
+        let approval = crate::session::initial_launch::check(&id, expected.generation, Some(epoch));
+        match approval {
+            Ok(()) => {
+                crate::session::initial_launch::with_resume(&id, expected.generation, || claim(row))
+            }
+            Err(error)
+                if can_settle_without_launch
+                    && matches!(
+                        error.downcast_ref::<crate::session::initial_launch::Refused>(),
+                        Some(crate::session::initial_launch::Refused::ChangedSetup)
+                    ) =>
+            {
+                // Fence the previous owner without carrying stale approval to the new
+                // generation. Retirement and metadata commit still require their proofs.
+                anyhow::ensure!(
+                    row.lifecycle_reservation.is_none()
+                        || row.lifecycle_reservation_is_owned(
+                            LifecycleOperation::Launch,
+                            expected.generation
+                        ),
+                    LifecycleReservationError::Superseded
+                );
+                Ok(claim(row)?.0)
+            }
+            Err(error) => Err(error),
+        }
     })?;
     Ok(owner)
 }
@@ -1230,6 +1278,11 @@ fn reserve_handoff_in(
         .store()
         .storage()
         .acquire_instance_lifecycle_lock(&expected.id)?;
+    crate::session::initial_launch::check(
+        &expected.id,
+        expected.lifecycle_generation,
+        Some(state.runtime.epoch()),
+    )?;
     let (target, may_fence_unborn) = state.acp_supervisor.capture_handoff_retirement(
         &expected.id,
         &profile,
@@ -1304,48 +1357,53 @@ fn reserve_handoff_in(
             }
         }
         let source_generation = row.lifecycle_generation;
-        let generation = row.try_acquire_lifecycle_reservation(
-            LifecycleOperation::Launch,
-            Instance::LIFECYCLE_RESERVATION_TTL,
-            crate::time::Timestamp::now(),
-        )?;
-        let unborn_fence = unborn_producer.map(|(producer_epoch, producer_id)| {
-            crate::session::TerminalHandoffUnbornFence {
-                producer_epoch,
-                producer_id,
-                source_generation,
-                fence_generation: generation,
-            }
-        });
-        let terminal = recorded.map(|outcome| match outcome {
-            TerminalConversation::Fresh => fresh_terminal_target(row.conversation_state()),
-            TerminalConversation::Continue => row.conversation_state(),
-        });
-        let outcome = crate::session::TerminalHandoffOutcome::of(&context, terminal.as_ref());
-        row.terminal_handoff = Some(Box::new(HandoffIntent {
-            id: intent_id,
-            profile,
-            profile_identity: identity,
-            generation,
-            target_generation: generation,
-            stage: HandoffStage::RetirementPending,
-            context,
-            source_acp_session_id: row.acp_session_id.clone(),
-            source_event_seq,
-            final_event_seq: None,
-            source_conversation: row.conversation_state(),
-            runner,
-            unborn_fence,
-            terminal,
-            outcome,
-            launch_required,
-            launch_started: false,
-            selector_ended: false,
-            launch: None,
-        }));
-        Ok(HandoffKey {
-            id: intent_id,
-            generation,
+        crate::session::initial_launch::with_resume(&expected.id, source_generation, || {
+            let generation = row.try_acquire_lifecycle_reservation(
+                LifecycleOperation::Launch,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                crate::time::Timestamp::now(),
+            )?;
+            let unborn_fence = unborn_producer.map(|(producer_epoch, producer_id)| {
+                crate::session::TerminalHandoffUnbornFence {
+                    producer_epoch,
+                    producer_id,
+                    source_generation,
+                    fence_generation: generation,
+                }
+            });
+            let terminal = recorded.map(|outcome| match outcome {
+                TerminalConversation::Fresh => fresh_terminal_target(row.conversation_state()),
+                TerminalConversation::Continue => row.conversation_state(),
+            });
+            let outcome = crate::session::TerminalHandoffOutcome::of(&context, terminal.as_ref());
+            row.terminal_handoff = Some(Box::new(HandoffIntent {
+                id: intent_id,
+                profile,
+                profile_identity: identity,
+                generation,
+                target_generation: generation,
+                stage: HandoffStage::RetirementPending,
+                context,
+                source_acp_session_id: row.acp_session_id.clone(),
+                source_event_seq,
+                final_event_seq: None,
+                source_conversation: row.conversation_state(),
+                runner,
+                unborn_fence,
+                terminal,
+                outcome,
+                launch_required,
+                launch_started: false,
+                selector_ended: false,
+                launch: None,
+            }));
+            Ok((
+                HandoffKey {
+                    id: intent_id,
+                    generation,
+                },
+                generation,
+            ))
         })
     });
     match reserved {
@@ -1765,10 +1823,27 @@ async fn terminal_handoff_request(
             .unwrap_or(false)
         };
         if instance.is_sandboxed() && instance.ensure_startable().is_ok() && !adopts_live_pane {
+            // Check before running sandbox preparation; reservation rechecks under native
+            // lifecycle exclusion after it.
+            let launching = instance.clone();
+            let epoch = state.runtime.epoch().to_owned();
+            let mut launching = match tokio::task::spawn_blocking(move || {
+                let mut launching = launching;
+                crate::server::session_spawn::bind_initial_plugins_for_launch(
+                    &mut launching,
+                    &epoch,
+                )?;
+                Ok::<_, anyhow::Error>(launching)
+            })
+            .await
+            {
+                Ok(Ok(launching)) => launching,
+                Ok(Err(error)) => return handoff_unavailable(&error),
+                Err(error) => return switch_unavailable(&error.into(), SWITCH_UNAVAILABLE),
+            };
             // Bring the container up while the Session is still in Structured view, so a
             // failure refuses the switch. A row that owes no launch has no container to start.
             // The launch exclusion replaces the handoff's.
-            let mut launching = instance.clone();
             // The Terminal launch runs after retirement, and the login gate counts only what
             // that launch forwards.
             launching.view = View::Terminal;
@@ -1846,7 +1921,12 @@ async fn terminal_handoff_request(
         .await;
         let owner = match reserved {
             Ok(Ok(owner)) => owner,
-            Ok(Err(error)) if error.is::<HandoffReserved>() => return handoff_unavailable(&error),
+            Ok(Err(error))
+                if error.is::<HandoffReserved>()
+                    || error.is::<crate::session::initial_launch::Refused>() =>
+            {
+                return handoff_unavailable(&error)
+            }
             Ok(Err(error)) if error.is::<crate::session::UnreceiptedTerminalPane>() => {
                 return (StatusCode::CONFLICT, error.to_string()).into_response()
             }
@@ -1859,16 +1939,17 @@ async fn terminal_handoff_request(
         let key = owner.key.expect("landed reservation");
         (key, Some(owner))
     };
+    let target = HandoffTarget {
+        id: id.clone(),
+        profile,
+        intent_id: key.id,
+    };
     match drive_terminal_handoff(
         state.clone(),
-        HandoffTarget {
-            id: id.clone(),
-            profile,
-            intent_id: key.id,
-        },
+        target.clone(),
         Some(exclusion),
         owner,
-        driver,
+        driver.clone(),
         true,
     )
     .await
@@ -1882,6 +1963,13 @@ async fn terminal_handoff_request(
                 error.downcast_ref().expect("checked above"),
             )
         }
+        Err(error) if error.is::<crate::session::initial_launch::Refused>() => {
+            if let Err(cleanup) = discard_failed_handoff(state, target, driver, &error).await {
+                tracing::warn!(target: "acp.switch", session = %id, %cleanup,
+                    "could not settle a refused first-start handoff");
+            }
+            handoff_unavailable(&error)
+        }
         Err(error) => match error.downcast_ref::<CommandSelectorEnded>() {
             Some(ended) => crate::server::api::text_error_with_code_header(
                 crate::daemon::ApiErrorCode::TerminalSwitchRefused(
@@ -1894,6 +1982,7 @@ async fn terminal_handoff_request(
     }
 }
 
+#[derive(Clone)]
 struct HandoffTarget {
     id: String,
     profile: String,
@@ -1955,9 +2044,12 @@ fn drive_terminal_handoff(
                         _ => {}
                     }
                     let unclaimed = TerminalHandoff::new(native, id.clone(), driver.clone());
+                    let epoch = state.runtime.epoch().to_owned();
                     owner = Some(
-                        tokio::task::spawn_blocking(move || claim_handoff_in(unclaimed, key))
-                            .await??,
+                        tokio::task::spawn_blocking(move || {
+                            claim_handoff_in(unclaimed, key, &epoch)
+                        })
+                        .await??,
                     );
                     claimed = true;
                 }
@@ -2061,6 +2153,11 @@ fn drive_terminal_handoff(
                     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                         let mut held =
                             TerminalHandoff::new(native, launch_id.clone(), launch_driver);
+                        crate::session::initial_launch::check(
+                            &launch_id,
+                            key.generation,
+                            Some(launch_state.runtime.epoch()),
+                        )?;
                         // End an owed switch for a conflicting selector only when no live pane
                         // remains and tmux can confirm that observation.
                         let ended = command_selector_conflicts(&row, false)
@@ -2248,26 +2345,53 @@ enum SupersededHandoff {
     Pending,
 }
 
-/// Whether a failed drive means the stored handoff may never finish: its generation was
-/// superseded, an archived or trashed row refuses its launch, or `sandbox.required` does.
+/// Whether a failed drive may end the stored handoff, including a refused first birth.
 fn handoff_may_have_ended(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<crate::session::LifecycleReservationError>(),
         Some(crate::session::LifecycleReservationError::Superseded)
     ) || error.is::<crate::session::StartBlocked>()
         || error.is::<crate::session::config::SandboxRequired>()
+        || error.is::<crate::session::initial_launch::Refused>()
+}
+
+async fn discard_failed_handoff(
+    state: Arc<AppState>,
+    target: HandoffTarget,
+    driver: Arc<crate::session::TerminalHandoffDriver>,
+    error: &anyhow::Error,
+) -> anyhow::Result<SupersededHandoff> {
+    let sandbox_refusal = error.downcast_ref().copied();
+    let initial_launch_refusal = error.is::<crate::session::initial_launch::Refused>();
+    tokio::task::spawn_blocking(move || {
+        let _driver = driver;
+        let _exclusion = tokio::runtime::Handle::current()
+            .block_on(HandoffExclusion::acquire(&state, &target.id))?;
+        let native = NativeHandoffStore::open(state.clone(), &target.profile, None)?;
+        discard_superseded_handoff_in(
+            &state,
+            native,
+            &target.id,
+            target.intent_id,
+            sandbox_refusal,
+            initial_launch_refusal,
+        )
+    })
+    .await?
 }
 
 /// End a handoff that can no longer finish: one whose generation the row has moved past, whose
 /// launch an archived or trashed row refuses, or which failed with `sandbox_refusal`. It drops
 /// only the matching intent, releases the launch reservation the handoff itself holds, and
-/// leaves a newer lifecycle owner's status alone.
+/// leaves a newer lifecycle owner's status alone. A first-start refusal ends only a still
+/// unborn Terminal launch and preserves its approval, topic and undelivered work.
 fn discard_superseded_handoff_in(
     state: &AppState,
     mut native: NativeHandoffStore,
     session_id: &str,
     intent_id: uuid::Uuid,
     sandbox_refusal: Option<crate::session::config::SandboxRequired>,
+    initial_launch_refusal: bool,
 ) -> anyhow::Result<SupersededHandoff> {
     use crate::session::{LifecycleOperation, LifecycleReservationError};
 
@@ -2285,7 +2409,40 @@ fn discard_superseded_handoff_in(
     else {
         return Ok(SupersededHandoff::Gone);
     };
-    let reason = if intent.generation != current.lifecycle_generation {
+    let initial_refusal = if initial_launch_refusal {
+        if current.view != View::Terminal
+            || intent.generation != current.lifecycle_generation
+            || intent.stage != HandoffStage::TerminalLaunchOwed
+            || intent.launch.is_some()
+            || intent.profile != native.storage().profile()
+            || intent.profile_identity != native.storage().bound_profile_identity()?
+            || (current.lifecycle_reservation.is_some()
+                && !current
+                    .lifecycle_reservation_is_owned(LifecycleOperation::Launch, intent.generation))
+        {
+            return Ok(SupersededHandoff::Pending);
+        }
+        intent.ensure_original_stopped(session_id)?;
+        crate::session::initial_launch::check(
+            session_id,
+            current.lifecycle_generation,
+            Some(state.runtime.epoch()),
+        )
+        .err()
+        .filter(|error| {
+            matches!(
+                error.downcast_ref::<crate::session::initial_launch::Refused>(),
+                Some(crate::session::initial_launch::Refused::ChangedSetup)
+            )
+        })
+    } else {
+        None
+    };
+    let reason = if let Some(refused) = initial_refusal.as_ref() {
+        refused.to_string()
+    } else if initial_launch_refusal {
+        return Ok(SupersededHandoff::Pending);
+    } else if intent.generation != current.lifecycle_generation {
         "a newer change to the Session replaced the switch".to_owned()
     } else if let Some(blocked) = (intent.stage == HandoffStage::TerminalLaunchOwed)
         .then(|| current.ensure_startable().err())
@@ -2329,13 +2486,25 @@ fn discard_superseded_handoff_in(
         row.terminal_handoff = None;
         row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, intent.generation);
         if owns_status {
-            row.status = Status::Error;
+            row.status = if initial_refusal.is_some() {
+                Status::Stopped
+            } else {
+                Status::Error
+            };
         }
         Ok(())
     })?;
     if owns_status {
+        let message = if initial_refusal.is_some() {
+            state
+                .acp_supervisor
+                .publish_startup_error(session_id, reason.clone());
+            reason
+        } else {
+            Instance::handoff_dropped(&reason)
+        };
         // Runtime only, like the selector-ended switch's: the commit just published the status.
-        if let Err(error) = native.adopt_last_error(&current, Instance::handoff_dropped(&reason)) {
+        if let Err(error) = native.adopt_last_error(&current, message) {
             tracing::warn!(target: "acp.switch", session = %session_id, %error, "dropped handoff's reason not published");
         }
     }
@@ -2461,33 +2630,25 @@ pub(crate) async fn recover_pending_terminal_handoffs(
                     "persisted terminal handoff ended without a launch")
             }
             Ok(Err(error)) if handoff_may_have_ended(&error) => {
-                let discard_state = state.clone();
-                let discard_id = log_id.clone();
-                let discard_driver = log_driver.clone();
-                let sandbox_refusal = error.downcast_ref().copied();
-                let discard = tokio::task::spawn_blocking(move || {
-                    let _driver = discard_driver;
-                    let _exclusion = tokio::runtime::Handle::current()
-                        .block_on(HandoffExclusion::acquire(&discard_state, &discard_id))?;
-                    let native =
-                        NativeHandoffStore::open(discard_state.clone(), &log_profile, None)?;
-                    discard_superseded_handoff_in(
-                        &discard_state,
-                        native,
-                        &discard_id,
+                let discard = discard_failed_handoff(
+                    state.clone(),
+                    HandoffTarget {
+                        id: log_id.clone(),
+                        profile: log_profile,
                         intent_id,
-                        sandbox_refusal,
-                    )
-                })
+                    },
+                    log_driver,
+                    &error,
+                )
                 .await;
                 match discard {
-                    Ok(Ok(SupersededHandoff::Gone)) => handoff_backoff::clear(intent_id),
-                    Ok(Ok(SupersededHandoff::Dropped)) => {
+                    Ok(SupersededHandoff::Gone) => handoff_backoff::clear(intent_id),
+                    Ok(SupersededHandoff::Dropped) => {
                         handoff_backoff::clear(intent_id);
                         tracing::warn!(target: "acp.switch", session = %log_id, %error,
                             "terminal handoff dropped");
                     }
-                    Ok(Err(error)) if error.is::<crate::session::SessionCommitApplied>() => {
+                    Err(error) if error.is::<crate::session::SessionCommitApplied>() => {
                         handoff_backoff::clear(intent_id);
                         tracing::warn!(target: "acp.switch", session = %log_id, %error,
                             "terminal handoff dropped before canonical adoption failed");
@@ -2495,7 +2656,7 @@ pub(crate) async fn recover_pending_terminal_handoffs(
                     other => {
                         handoff_backoff::record_failure(intent_id, std::time::Instant::now());
                         tracing::warn!(target: "acp.switch", session = %log_id, %error,
-                            discard = ?other.map(|r| r.map_err(|e| e.to_string())),
+                            discard = ?other,
                             "terminal handoff remains pending");
                     }
                 }
@@ -2806,6 +2967,30 @@ mod tests {
         Ok(())
     }
 
+    async fn reserve_unborn_handoff_producer(
+        state: &Arc<AppState>,
+        row: &Instance,
+    ) -> anyhow::Result<crate::acp::supervisor::ResumeReservation> {
+        let producer = state
+            .acp_supervisor
+            .reserve_spawn(
+                &row.id,
+                crate::acp::supervisor::ResumeKind::SpawnFirst,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await?;
+        producer
+            .lease()
+            .set_admission(Some(crate::acp::supervisor::LaunchAdmission {
+                store: Arc::new(crate::session::Storage::open_unwatched(
+                    &row.source_profile,
+                )?),
+                generation: row.lifecycle_generation,
+                namespace: Some(state.profile_namespace.clone()),
+            }));
+        Ok(producer)
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn disable_without_context_retires_an_unborn_producer_without_journal_debt(
@@ -2829,22 +3014,8 @@ mod tests {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = handoff_test_app_state(vec![row.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let producer = state
-            .acp_supervisor
-            .reserve_spawn(
-                &row.id,
-                crate::acp::supervisor::ResumeKind::SpawnFirst,
-                crate::process::worker_registry::ResumeAuthority::Explicit,
-            )
-            .await?;
+        let producer = reserve_unborn_handoff_producer(&state, &row).await?;
         let lease = producer.lease().clone();
-        lease.set_admission(Some(crate::acp::supervisor::LaunchAdmission {
-            store: Arc::new(crate::session::Storage::open_unwatched(
-                &row.source_profile,
-            )?),
-            generation: row.lifecycle_generation,
-            namespace: Some(state.profile_namespace.clone()),
-        }));
         let cancellation = lease.cancellation().clone();
         let disabling = acp_disable(
             State(state.clone()),
@@ -2923,6 +3094,395 @@ mod tests {
             .capture_retirement(&row.id)?
             .lease
             .is_none());
+        Ok(())
+    }
+
+    /// Interrupt a real fenced retirement at the requested durable stage.
+    async fn interrupt_unborn_terminal_handoff(
+        state: &Arc<AppState>,
+        row: &Instance,
+        producer: crate::acp::supervisor::ResumeReservation,
+        stage: HandoffStage,
+    ) -> anyhow::Result<()> {
+        let cancellation = producer.lease().cancellation().clone();
+        let driver =
+            Arc::new(crate::session::try_acquire_terminal_handoff_driver(&row.id)?.unwrap());
+        let (native, expected) = load_handoff_row(state, &row.source_profile, &row.id).await?;
+        let reserve_state = state.clone();
+        let source_event_seq = state.acp_event_store.highest_seq_checked(&row.id)?;
+        let owner = tokio::task::spawn_blocking(move || {
+            reserve_handoff_in(
+                native,
+                &expected,
+                HandoffContext::Discard,
+                Some(TerminalConversation::Fresh),
+                source_event_seq,
+                reserve_state,
+                driver,
+            )
+        })
+        .await??;
+        let key = owner.key.unwrap();
+        let intent = owner
+            .store()
+            .storage()
+            .load()?
+            .into_iter()
+            .find(|candidate| candidate.id == row.id)
+            .unwrap()
+            .terminal_handoff
+            .unwrap();
+        let mut target = state.acp_supervisor.capture_retirement(&row.id)?;
+        intent.ensure_retirement_target(&row.id, &mut target)?;
+        let stopping = state.acp_supervisor.shutdown_captured_and_delete_and_wait(
+            &row.id,
+            &target,
+            std::time::Duration::from_secs(5),
+        );
+        tokio::pin!(stopping);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                stopped = &mut stopping => anyhow::bail!("producer settled before its reservation was dropped: {stopped:?}"),
+                () = cancellation.cancelled() => Ok::<_, anyhow::Error>(()),
+            }
+        })
+        .await??;
+        drop(producer);
+        state.acp_supervisor.retry_pending_teardowns().await;
+        stopping.await?;
+        let completed = intent.completed_runner(&row.id, &target)?;
+        if stage == HandoffStage::RetirementPending {
+            drop(owner);
+            state.runtime.work.drain().await;
+            return Ok(());
+        }
+        let final_seq = state.acp_event_store.highest_seq_checked(&row.id)?;
+        let final_event = state
+            .acp_event_store
+            .handoff_context_event(&row.id, source_event_seq, final_seq)?
+            .map(|(_, event)| event);
+        let save_id = row.id.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let _title = crate::session::acquire_session_title_lock(&save_id)?;
+            let _lifecycle = owner
+                .store()
+                .storage()
+                .acquire_instance_lifecycle_lock(&save_id)?;
+            record_retired_handoff_in(
+                owner.store(),
+                &save_id,
+                key,
+                completed,
+                final_seq,
+                final_event,
+            )?;
+            if stage == HandoffStage::TerminalLaunchOwed {
+                commit_terminal_in(owner.store(), &save_id, key)?;
+            }
+            drop(_lifecycle);
+            drop(_title);
+            drop(owner);
+            Ok(())
+        })
+        .await??;
+        state.acp_supervisor.acknowledge_retirement(&target)?;
+        state.runtime.work.drain().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unborn_terminal_handoff_preserves_first_start_approval() -> anyhow::Result<()> {
+        use crate::session::initial_launch;
+        use crate::session::TerminalHandoffStage::{
+            RetirementPending, TerminalCommitOwed, TerminalLaunchOwed,
+        };
+        let switches = [
+            ("unchanged switch", None, false, false, false),
+            ("changed switch", None, true, false, false),
+            (
+                "unchanged recovery",
+                Some(TerminalLaunchOwed),
+                false,
+                false,
+                false,
+            ),
+            ("changed retry", Some(TerminalLaunchOwed), true, false, true),
+        ];
+        let interrupted = [RetirementPending, TerminalCommitOwed, TerminalLaunchOwed]
+            .into_iter()
+            .flat_map(|stage| {
+                [
+                    ("registry reload", Some(stage), true, false, false),
+                    ("Daemon restart", Some(stage), false, true, false),
+                ]
+            });
+        for (cause, stage, changed, restarted, retry) in switches.into_iter().chain(interrupted) {
+            let case = format!("{cause} {stage:?}");
+            let owed = stage.is_some();
+            let _home = crate::session::test_support::isolate_app_dir();
+            let mut registry = Some(crate::plugin::install_test_registry(Vec::new()));
+            crate::session::config::update_app_state(|state| {
+                state.has_acknowledged_agent_hooks = true;
+            })?;
+            crate::session::config::update_config(|config| {
+                config.systemd.enabled = false;
+                config.session.agent_hooks = false;
+                config.session.smart_rename = false;
+            })?;
+            let project = tempfile::tempdir()?;
+            let mut row = Instance::new(&case, project.path().to_str().unwrap());
+            row.view = View::Structured;
+            row.status = Status::Stopped;
+            row.source_profile = "default".into();
+            row.command = "sleep 60".into();
+            let initial_turn = crate::session::PendingInitialTurn::for_test(
+                "Keep this initial turn exactly.\nSecond line.",
+            );
+            row.pending_initial_turn = Some(initial_turn.clone());
+            let name = crate::tmux::Session::generate_name(&row.id, &row.title);
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![row.clone()],
+            );
+            let mut state = handoff_test_app_state(vec![row.clone()]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let acceptance = initial_launch::Acceptance::capture(state.runtime.epoch());
+            initial_launch::record(&row.id, row.lifecycle_generation, &acceptance)?;
+            state
+                .session_service
+                .enqueue_prompt_durably(
+                    &row.id,
+                    "queued-after-initial".into(),
+                    "Keep this queued work too".into(),
+                    Vec::new(),
+                    None,
+                    Default::default(),
+                    false,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("queue fixture failed: {error:?}"))?;
+            let storage = crate::session::Storage::open_unwatched("default")?;
+            if let Some(stage) = stage {
+                let producer = reserve_unborn_handoff_producer(&state, &row).await?;
+                interrupt_unborn_terminal_handoff(&state, &row, producer, stage).await?;
+                let current = storage
+                    .load()?
+                    .into_iter()
+                    .find(|r| r.id == row.id)
+                    .unwrap();
+                let intent = current.terminal_handoff.as_ref().unwrap();
+                assert_eq!(intent.stage, stage, "{case}");
+                assert!(intent.launch.is_none(), "{case}");
+                assert!(intent.unborn_fence.is_some(), "{case}");
+                assert_eq!(
+                    intent.final_event_seq.is_some(),
+                    stage != RetirementPending,
+                    "{case}"
+                );
+                assert!(
+                    !crate::tmux::Session::from_name(&name).exists_live(),
+                    "{case}"
+                );
+                assert_eq!(
+                    current.lifecycle_generation,
+                    row.lifecycle_generation + 1,
+                    "{case}"
+                );
+                assert_eq!(
+                    initial_launch::pending(&row.id)?,
+                    Some(initial_launch::Admission {
+                        generation: current.lifecycle_generation,
+                        acceptance,
+                    }),
+                    "{case}"
+                );
+            }
+            let before = storage
+                .load()?
+                .into_iter()
+                .find(|r| r.id == row.id)
+                .unwrap();
+            let queue = serde_json::to_value(&before.queued_prompts)?;
+            assert_eq!(before.queued_prompts.len(), 1, "{case}");
+            if changed {
+                drop(registry.take());
+                registry = Some(crate::plugin::install_test_registry(Vec::new()));
+            }
+            let sentinel = state.acp_event_store.highest_seq_checked(&row.id)? + 1;
+            state.acp_event_store.record(
+                &row.id,
+                sentinel,
+                &crate::acp::Event::Stopped {
+                    reason: "retained structured topic".into(),
+                    initiator: None,
+                },
+            )?;
+            state.acp_supervisor.observe_stored_seq(&row.id, sentinel);
+            if restarted {
+                let old_epoch = state.runtime.epoch().to_owned();
+                let recovered =
+                    crate::server::test_support::build_test_app_state_impl_with_event_store(
+                        storage.load()?,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        Some(state.acp_event_store.clone()),
+                        |_| {},
+                        |supervisor| supervisor,
+                    );
+                crate::server::test_support::refresh_canonical_metadata_for_test(&recovered).await;
+                recovered
+                    .acp_supervisor
+                    .hydrate_seqs([(row.id.clone(), sentinel)]);
+                assert_ne!(recovered.runtime.epoch(), old_epoch, "{case}");
+                state = recovered;
+            }
+            let journal_path =
+                crate::session::get_app_dir()?.join("initial-launch-admissions.json");
+            let journal = std::fs::read(&journal_path)?;
+            if restarted && stage == Some(TerminalLaunchOwed) {
+                // Unreadable approval is not changed setup: the switch stays owed.
+                std::fs::write(&journal_path, b"{")?;
+                recover_pending_terminal_handoffs(&state, HandoffRecovery::Startup).await;
+                state.runtime.work.drain().await;
+                let kept = storage
+                    .load()?
+                    .into_iter()
+                    .find(|r| r.id == row.id)
+                    .unwrap();
+                assert!(kept.terminal_handoff.is_some(), "{case}");
+                std::fs::write(&journal_path, &journal)?;
+            }
+            if owed && !retry {
+                recover_pending_terminal_handoffs(
+                    &state,
+                    if restarted {
+                        HandoffRecovery::Startup
+                    } else {
+                        HandoffRecovery::Maintenance
+                    },
+                )
+                .await;
+            } else {
+                let response = Box::pin(acp_disable(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    Default::default(),
+                ))
+                .await
+                .into_response();
+                let status = response.status();
+                if changed {
+                    assert_eq!(status, StatusCode::CONFLICT, "{case}");
+                    assert_eq!(
+                        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                        "plugins_changed",
+                        "{case}"
+                    );
+                } else if !status.is_success() {
+                    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+                    anyhow::bail!("{case}: {status}: {}", String::from_utf8_lossy(&body));
+                }
+            }
+            state.runtime.work.drain().await;
+            let current = storage
+                .load()?
+                .into_iter()
+                .find(|r| r.id == row.id)
+                .unwrap();
+            if !changed && !restarted {
+                assert!(
+                    crate::tmux::Session::from_name(&name).exists_live(),
+                    "{case}"
+                );
+                assert!(current.terminal_handoff.is_none(), "{case}");
+                assert!(initial_launch::pending(&row.id)?.is_none(), "{case}");
+                assert_eq!(
+                    current.lifecycle_generation,
+                    row.lifecycle_generation + if owed { 3 } else { 2 },
+                    "{case}"
+                );
+                continue;
+            }
+            assert_eq!(std::fs::read(&journal_path)?, journal, "{case}");
+            assert_eq!(current.pending_initial_turn, Some(initial_turn), "{case}");
+            assert_eq!(
+                serde_json::to_value(&current.queued_prompts)?,
+                queue,
+                "{case}"
+            );
+            assert_eq!(current.status, Status::Stopped, "{case}");
+            let reclaimed_metadata = matches!(stage, Some(RetirementPending | TerminalCommitOwed));
+            assert_eq!(
+                current.lifecycle_generation,
+                before.lifecycle_generation + u64::from(reclaimed_metadata),
+                "{case}"
+            );
+            assert_eq!(
+                current.view,
+                if owed {
+                    View::Terminal
+                } else {
+                    View::Structured
+                },
+                "{case}"
+            );
+            assert!(current.terminal_handoff.is_none(), "{case}");
+            assert!(current.lifecycle_reservation.is_none(), "{case}");
+            assert!(
+                !crate::tmux::Session::from_name(&name).exists_live(),
+                "{case}"
+            );
+            let events = state.acp_event_store.replay_from(&row.id, 0);
+            assert!(events.iter().any(|(seq, _)| *seq == sentinel), "{case}");
+            if owed {
+                assert!(
+                    events.iter().any(|(_, event)| matches!(event,
+                        crate::acp::Event::AgentStartupError { message, .. }
+                            if message.contains("agent setup changed")
+                    )),
+                    "{case}"
+                );
+            }
+            if owed && !retry {
+                // Recovering the switch never approved launch. The explicit request can now.
+                let response = if restarted {
+                    Box::pin(crate::server::api::sessions::start_session(
+                        State(state.clone()),
+                        Path(row.id.clone()),
+                        axum::http::HeaderMap::new(),
+                        None,
+                        Ok(None),
+                    ))
+                    .await
+                    .into_response()
+                } else {
+                    Box::pin(crate::server::api::sessions::restart_session(
+                        State(state.clone()),
+                        Path(row.id.clone()),
+                        axum::http::HeaderMap::new(),
+                        Ok(None),
+                    ))
+                    .await
+                };
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+                assert!(
+                    status.is_success(),
+                    "{case}: {status}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+                assert!(initial_launch::pending(&row.id)?.is_none(), "{case}");
+                assert!(
+                    crate::tmux::Session::from_name(&name).exists_live(),
+                    "{case}"
+                );
+                state.runtime.work.drain().await;
+            }
+            drop(registry);
+        }
         Ok(())
     }
 
@@ -5977,7 +6537,9 @@ mod tests {
         let intent_id = key.id;
         let driver = Arc::new(crate::session::try_acquire_terminal_handoff_driver(id)?.unwrap());
         let unclaimed = TerminalHandoff::new(native, id.to_owned(), driver.clone());
-        let owner = tokio::task::spawn_blocking(move || claim_handoff_in(unclaimed, key)).await??;
+        let epoch = state.runtime.epoch().to_owned();
+        let owner =
+            tokio::task::spawn_blocking(move || claim_handoff_in(unclaimed, key, &epoch)).await??;
         let profile = "default".to_owned();
         let target = HandoffTarget {
             id: id.to_owned(),

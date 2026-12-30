@@ -168,6 +168,17 @@ impl Instance {
         }
         if let Some((key, _)) = handoff {
             self.validate_terminal_handoff(storage, key)?;
+            if let Some(admission) = crate::session::initial_launch::pending(&self.id)? {
+                // The runtime snapshot may not survive the durable view transition. Pin
+                // preparation and hooks to the registry that matches the saved approval.
+                let (identity, plugins) = crate::plugin::registry_snapshot();
+                anyhow::ensure!(
+                    admission.generation == key.generation
+                        && admission.acceptance.registry == identity,
+                    crate::session::initial_launch::Refused::ChangedSetup
+                );
+                self.bind_initial_plugins(plugins);
+            }
         }
         if self.is_structured() {
             return Ok(LaunchSidOutcome::Skipped);
@@ -244,12 +255,15 @@ impl Instance {
             )?
         };
 
-        // Direct Start is explicit; create uses its pre-minted reservation instead.
-        if let Err(error) = crate::session::initial_launch::explicit_start(&self.id) {
-            self.fail_reserved_launch(storage, generation, &error, None, None);
-            return Err(error);
+        // A view handoff (including automatic recovery) carries the original approval;
+        // only a direct Start may approve changed setup.
+        if handoff.is_none() {
+            if let Err(error) = crate::session::initial_launch::explicit_start(&self.id) {
+                self.fail_reserved_launch(storage, generation, &error, None, None);
+                return Err(error);
+            }
+            self.clear_initial_plugins();
         }
-        self.clear_initial_plugins();
         // Hooks may invoke aoe; retain the token, not the flocks, across them.
         drop(lifecycle_lock);
         drop(title_lock);
@@ -269,6 +283,7 @@ impl Instance {
             return Err(error);
         }
         if let Some((key, _)) = handoff {
+            crate::session::initial_launch::check(&self.id, key.generation, None)?;
             self.validate_terminal_handoff_target(storage, key)?;
         }
         self.reconcile_sidecar_into_disk_in(storage)?;
@@ -567,22 +582,26 @@ impl Instance {
                 LifecycleReservationError::Superseded
             );
             row.ensure_startable()?;
-            let generation = row
-                .lifecycle_generation
-                .checked_add(1)
-                .ok_or(LifecycleReservationError::GenerationOverflow)?;
-            row.lifecycle_generation = generation;
-            row.lifecycle_reservation = Some(LifecycleReservation {
-                op: LifecycleOperation::Launch,
-                generation,
-                at: Timestamp::now(),
-                owner: None,
-            });
-            row.status = Status::Starting;
-            row.set_idle_entry(None);
-            let pending = row.terminal_handoff.as_mut().expect("validated handoff");
-            pending.generation = generation;
-            pending.launch_started = true;
+            let generation =
+                crate::session::initial_launch::with_resume(&id, row.lifecycle_generation, || {
+                    let generation = row
+                        .lifecycle_generation
+                        .checked_add(1)
+                        .ok_or(LifecycleReservationError::GenerationOverflow)?;
+                    row.lifecycle_generation = generation;
+                    row.lifecycle_reservation = Some(LifecycleReservation {
+                        op: LifecycleOperation::Launch,
+                        generation,
+                        at: Timestamp::now(),
+                        owner: None,
+                    });
+                    row.status = Status::Starting;
+                    row.set_idle_entry(None);
+                    let pending = row.terminal_handoff.as_mut().expect("validated handoff");
+                    pending.generation = generation;
+                    pending.launch_started = true;
+                    Ok((generation, generation))
+                })?;
             candidate = Some(generation);
             Ok(())
         });

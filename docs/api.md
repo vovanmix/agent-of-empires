@@ -1071,7 +1071,9 @@ plugin sends do not. A refused request keeps the saved approval. Interrupted
 first starts whose accepted setup cannot be proven wait for
 that explicit start instead of launching automatically. Until then, `/ensure`
 on such a Terminal session returns `409` `plugins_changed`; use `/start` or
-`/restart`.
+`/restart`. If a switch from Structured to Terminal view was already admitted,
+recovery can finish the switch without starting the agent. The Session remains
+stopped with its initial prompt, queued work, and Structured history intact.
 
 An omitted `profile` targets the served profile reported by `GET /api/about`, not
 the machine-default profile. Load project registries and launch defaults for that

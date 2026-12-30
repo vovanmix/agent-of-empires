@@ -34,7 +34,10 @@ pub(crate) use rate_limit::{
     failover_target, first_free_account_blocking, launch_account, note_failed_swap, pool_exhausted,
     preferred_account, FailoverSettings,
 };
-pub(crate) use resume::{trigger_resume_background, trigger_resume_observing, ResumeTrigger};
+pub(crate) use resume::{
+    launch_reserved_resume_background, trigger_resume_background, trigger_resume_observing,
+    ResumeTrigger,
+};
 
 use resume::{resume_one, ResumeTarget};
 
