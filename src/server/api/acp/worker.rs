@@ -404,9 +404,7 @@ pub async fn restart_acp(
     match work
         .run(
             "server.acp.restart",
-            crate::server::preparation::scope_current(async move {
-                restart_acp_inner(state, id, req).await
-            }),
+            crate::server::preparation::scope_current(restart_acp_inner(state, id, req)),
         )
         .await
     {

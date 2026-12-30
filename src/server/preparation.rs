@@ -14,6 +14,7 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use futures_util::{future::Either, FutureExt};
 
 use super::auth::{
     AuthenticatedBrowserSession, AuthenticatedDeviceClient, AuthenticatedTokenHash, CallerAddress,
@@ -197,12 +198,12 @@ where
 /// Capture context before another task is scheduled; task locals are not
 /// inherited by Tokio or RuntimeWork spawns.
 pub(crate) fn scope_current<F: Future>(work: F) -> impl Future<Output = F::Output> {
-    let owner = current();
-    async move {
-        match owner {
-            Some(owner) => ASYNC_OWNER.scope(owner, work).await,
-            None => work.await,
-        }
+    // Select synchronously so the future is stored only once. An async wrapper
+    // retains its captured work alongside the nested await state, multiplying
+    // large launch futures through RuntimeWork and task supervision.
+    match current() {
+        Some(owner) => Either::Left(ASYNC_OWNER.scope(owner, work)),
+        None => Either::Right(work),
     }
 }
 
@@ -252,14 +253,18 @@ impl QueuedPreparations {
             child
         });
         self.remaining -= 1;
-        async move {
-            match owner {
-                Some(owner) => {
-                    let _end = EndOwner(owner.clone());
-                    ASYNC_OWNER.scope(owner, work).await
-                }
-                None => work.await,
+        match owner {
+            Some(owner) => {
+                let end = EndOwner(owner.clone());
+                Either::Left(ASYNC_OWNER.scope(
+                    owner,
+                    work.map(move |output| {
+                        drop(end);
+                        output
+                    }),
+                ))
             }
+            None => Either::Right(work),
         }
     }
 }
@@ -485,11 +490,13 @@ pub(super) async fn middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    if !preparation_route(&request) || !request.headers().contains_key(PREPARATION_KEY_HEADER) {
+    // Handlers retain read-only admission: Ensure can observe an existing
+    // agent without launching one, so progress tracking must not reject it.
+    if state.read_only
+        || !preparation_route(&request)
+        || !request.headers().contains_key(PREPARATION_KEY_HEADER)
+    {
         return next.run(request).await;
-    }
-    if state.read_only {
-        return super::api::read_only_response();
     }
     let mut keys = request.headers().get_all(PREPARATION_KEY_HEADER).iter();
     let key = keys
