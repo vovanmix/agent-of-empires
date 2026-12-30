@@ -1359,7 +1359,9 @@ pub fn sync_skills_into(
     options: &SyncOptions,
 ) -> Vec<SyncOutcome> {
     sync_into(target_dir, app_dir, markers, options, || {
-        Work::change(|| std::fs::create_dir_all(target_dir)).context("given up")??;
+        if !options.existing_only {
+            Work::change(|| std::fs::create_dir_all(target_dir)).context("given up")??;
+        }
         open_located(target_dir)
     })
 }
@@ -1460,7 +1462,7 @@ fn sync_into(
     let scoped = !options.only.is_empty();
     let mut out = Vec::new();
     let managed = list_managed(&managed_root);
-    if managed.is_empty() && !target_dir.exists() {
+    if (managed.is_empty() || options.existing_only) && !target_dir.exists() {
         return out;
     }
     let in_scope = |skill: &&String| !scoped || options.only.contains(*skill);
@@ -1501,18 +1503,14 @@ fn sync_into(
     }
     // The sync that held the lock can have copied a skill created since.
     let managed = list_managed(&managed_root);
-    recover_abandoned(&target, markers, ABANDONED_AFTER);
+    if !options.existing_only {
+        recover_abandoned(&target, markers, ABANDONED_AFTER);
+    }
     for skill in managed.iter().filter(in_scope) {
         if Work::given_up() {
             return out;
         }
-        out.push(sync_one(
-            &managed_root,
-            &target,
-            markers,
-            skill,
-            options.replace.contains(skill),
-        ));
+        out.extend(sync_one(&managed_root, &target, markers, skill, options));
     }
     // A scoped sync must not withdraw another skill's copies: the user asked
     // about one skill, so the rest of the root is none of its business.
@@ -1527,6 +1525,9 @@ fn sync_into(
 /// already owns current".
 #[derive(Debug, Default, Clone)]
 pub struct SyncOptions {
+    /// Refresh only existing AoE copies. Never create a folder or a missing skill, restore an
+    /// abandoned backup, or take over a foreign or edited entry, even when named in `replace`.
+    pub existing_only: bool,
     /// Skills the user has explicitly asked AoE to take over, so a destination AoE does not own is
     /// overwritten instead of reported.
     pub replace: HashSet<String>,
@@ -1563,15 +1564,22 @@ fn sync_one(
     target: &AnchoredDir,
     markers: &[Cow<'static, str>],
     directory: &str,
-    replace: bool,
-) -> SyncOutcome {
-    let outcome = |status, message: Option<String>| SyncOutcome {
-        root: markers[0].to_string(),
-        location: target.path().to_string_lossy().into_owned(),
-        directory: directory.to_string(),
-        status,
-        replaceable: status == SyncStatus::Conflict,
-        message,
+    options: &SyncOptions,
+) -> Option<SyncOutcome> {
+    let owned = ownership(target, Path::new(directory), markers, directory);
+    if options.existing_only && matches!(owned, Ownership::Absent | Ownership::Foreign) {
+        return None;
+    }
+    let replace = !options.existing_only && options.replace.contains(directory);
+    let outcome = |status, message: Option<String>| {
+        Some(SyncOutcome {
+            root: markers[0].to_string(),
+            location: target.path().to_string_lossy().into_owned(),
+            directory: directory.to_string(),
+            status,
+            replaceable: status == SyncStatus::Conflict,
+            message,
+        })
     };
     let src = match open_skill(managed_root, directory) {
         Ok(src) => src,
@@ -1581,7 +1589,6 @@ fn sync_one(
         Ok(d) => d,
         Err(e) => return outcome(SyncStatus::Error, Some(describe(e))),
     };
-    let owned = ownership(target, Path::new(directory), markers, directory);
     let installed = |status, message: Option<&str>| match install(
         &src,
         target,
@@ -1589,6 +1596,7 @@ fn sync_one(
         directory,
         &src_digest,
         replace,
+        !options.existing_only,
     ) {
         Ok(()) => outcome(status, message.map(str::to_string)),
         Err(SkillError::Collision(m)) => outcome(SyncStatus::Conflict, Some(m)),
@@ -1622,6 +1630,7 @@ fn install(
     directory: &str,
     digest: &str,
     replace: bool,
+    create: bool,
 ) -> Result<(), SkillError> {
     let given_up = || SkillError::Unanswered("given up".to_string());
     if Work::given_up() {
@@ -1666,7 +1675,7 @@ fn install(
         .entry_stat(dest)
         .map_err(SkillError::Io)?
         .map(|_| PathBuf::from(format!("{BACKUP_PREFIX}{}.{directory}", Uuid::new_v4())));
-    if backup.is_some() && !replace && !clean(dest) {
+    if (backup.is_none() && !create) || (backup.is_some() && !replace && !clean(dest)) {
         let _ = remove_dir(target, &staging);
         return Err(changed());
     }
@@ -1774,11 +1783,33 @@ fn remove_orphans(
             message,
         };
         match ownership(target, Path::new(&entry), markers, &name) {
-            Ownership::Clean { .. } => match discard(target, Path::new(&entry)) {
-                None => break,
-                Some(Ok(())) => out.push(outcome(SyncStatus::Removed, None)),
-                Some(Err(e)) => out.push(outcome(SyncStatus::Error, Some(e.to_string()))),
-            },
+            Ownership::Clean { .. } => {
+                let backup = PathBuf::from(format!("{BACKUP_PREFIX}{}.{name}", Uuid::new_v4()));
+                let removed = Work::change(|| -> std::io::Result<bool> {
+                    rename_in(target, Path::new(&entry), &backup)?;
+                    if matches!(
+                        ownership(target, &backup, markers, &name),
+                        Ownership::Clean { .. }
+                    ) {
+                        Ok(true)
+                    } else {
+                        restore(target, &backup, Path::new(&entry));
+                        Ok(false)
+                    }
+                });
+                match removed {
+                    None => break,
+                    Some(Ok(true)) => {
+                        let _ = remove_dir(target, &backup);
+                        out.push(outcome(SyncStatus::Removed, None));
+                    }
+                    Some(Ok(false)) => out.push(outcome(
+                        SyncStatus::Conflict,
+                        Some("the copy changed during removal; preserving it".to_string()),
+                    )),
+                    Some(Err(e)) => out.push(outcome(SyncStatus::Error, Some(e.to_string()))),
+                }
+            }
             Ownership::Drifted => out.push(outcome(
                 SyncStatus::Conflict,
                 Some(
@@ -1945,6 +1976,27 @@ pub fn sync_for_agent(
     // Never replaces: a session launching must not overwrite a skill the user
     // wrote by hand, no matter what the managed store contains.
     Some(sync_into_root(root, app_dir, &SyncOptions::default(), None))
+}
+
+/// Refresh only the copies OpenCode keeps reading from Claude's default folder, even when a
+/// different profile moved Claude's store elsewhere. Never seeds that folder.
+pub fn refresh_opencode_claude(home: &Path, app_dir: &Path) -> Vec<SyncOutcome> {
+    let root = SkillRoot {
+        markers: vec![OPENCODE_CLAUDE_MARKER.into()],
+        ..SkillRoot::new(
+            home,
+            OPENCODE_CLAUDE.id,
+            OPENCODE_CLAUDE.label,
+            home.join(OPENCODE_CLAUDE.relative_path),
+            OPENCODE_CLAUDE.consumers,
+            OPENCODE_CLAUDE.primary_agent,
+        )
+    };
+    let options = SyncOptions {
+        existing_only: true,
+        ..SyncOptions::default()
+    };
+    sync_into_root(&root, app_dir, &options, None)
 }
 
 fn known_root<'a>(roots: &'a [SkillRoot], id: &str) -> Result<&'a SkillRoot, SkillError> {
@@ -2298,6 +2350,163 @@ mod tests {
         assert_eq!(primary.id, "opencode-user");
         let back = sync_all_roots(&roots_in(&home), &app, &SyncOptions::default());
         assert!(back.iter().all(|o| o.status == SyncStatus::Unchanged));
+    }
+
+    #[test]
+    fn opencode_refresh_updates_and_removes_only_unedited_owned_copies() {
+        for deleted in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (home, app) = (tmp.path().join("home"), tmp.path().join("app"));
+            let target = home.join(".claude/skills");
+            let names = [
+                "clean",
+                "edited",
+                "unreadable",
+                "foreign",
+                "root",
+                "name",
+                "missing",
+            ];
+            for name in names {
+                create_skill(&app, name, Some("old")).unwrap();
+            }
+            sync_skills_into(
+                &target,
+                &app,
+                &["claude-user".into()],
+                &SyncOptions::default(),
+            );
+            std::fs::write(target.join("edited/SKILL.md"), "mine").unwrap();
+            std::fs::remove_file(target.join("unreadable/SKILL.md")).unwrap();
+            std::os::unix::fs::symlink("absent", target.join("unreadable/SKILL.md")).unwrap();
+            std::fs::remove_file(target.join("foreign").join(PROPAGATION_MARKER)).unwrap();
+            for name in ["root", "name"] {
+                let path = target.join(name).join(PROPAGATION_MARKER);
+                let mut marker: PropagationMarker =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                if name == "root" {
+                    marker.root = "other".into();
+                } else {
+                    marker.directory = "other".into();
+                }
+                std::fs::write(path, serde_json::to_vec(&marker).unwrap()).unwrap();
+            }
+            std::fs::remove_dir_all(target.join("missing")).unwrap();
+            for name in names {
+                delete_skill(&app, name).unwrap();
+                if !deleted {
+                    create_skill(&app, name, Some("new")).unwrap();
+                }
+            }
+
+            let outcomes = refresh_opencode_claude(&home, &app);
+            let expected = if deleted {
+                SyncStatus::Removed
+            } else {
+                SyncStatus::Updated
+            };
+            assert_eq!(status_of(&outcomes, "clean"), expected);
+            if !deleted {
+                assert!(std::fs::read_to_string(target.join("clean/SKILL.md"))
+                    .unwrap()
+                    .contains("new"));
+            } else {
+                assert!(!target.join("clean").exists());
+            }
+            assert_eq!(
+                std::fs::read_to_string(target.join("edited/SKILL.md")).unwrap(),
+                "mine"
+            );
+            assert!(target.join("unreadable/SKILL.md").is_symlink());
+            for name in ["foreign", "root", "name"] {
+                assert!(std::fs::read_to_string(target.join(name).join("SKILL.md"))
+                    .unwrap()
+                    .contains("old"));
+                assert!(!outcomes.iter().any(|o| o.directory == name));
+            }
+            assert!(!target.join("missing").exists());
+        }
+    }
+
+    #[test]
+    fn opencode_refresh_does_not_seed_a_missing_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, app) = (tmp.path().join("home"), tmp.path().join("app"));
+        create_skill(&app, "s", Some("managed")).unwrap();
+        assert!(refresh_opencode_claude(&home, &app).is_empty());
+        assert!(!home.exists());
+    }
+
+    #[test]
+    fn opencode_refresh_does_not_recreate_a_copy_removed_during_the_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, app) = (tmp.path().join("home"), tmp.path().join("app"));
+        let target = home.join(".claude/skills");
+        create_skill(&app, "s", Some("old")).unwrap();
+        sync_skills_into(
+            &target,
+            &app,
+            &["claude-user".into()],
+            &SyncOptions::default(),
+        );
+        delete_skill(&app, "s").unwrap();
+        create_skill(&app, "s", Some("new")).unwrap();
+        let copy = target.join("s");
+        let removed = copy.clone();
+        let managed = app.join("skills/s");
+        let outcomes = while_answering(&target.clone(), move || {
+            ON_DIGEST.set(Some(Box::new(move |dir| {
+                if dir == managed {
+                    std::fs::remove_dir_all(&removed).unwrap();
+                }
+            })));
+            let options = SyncOptions {
+                existing_only: true,
+                ..SyncOptions::default()
+            };
+            sync_skills_into(&target, &app, &["claude-user".into()], &options)
+        })
+        .unwrap();
+        assert_eq!(status_of(&outcomes, "s"), SyncStatus::Conflict);
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn opencode_refresh_preserves_an_edit_made_during_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, app) = (tmp.path().join("home"), tmp.path().join("app"));
+        let target = home.join(".claude/skills");
+        create_skill(&app, "s", Some("managed")).unwrap();
+        sync_skills_into(
+            &target,
+            &app,
+            &["claude-user".into()],
+            &SyncOptions::default(),
+        );
+        delete_skill(&app, "s").unwrap();
+        let outcomes = while_answering(&target.clone(), move || {
+            ON_DIGEST.set(Some(Box::new(|dir| {
+                if dir
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(BACKUP_PREFIX)
+                {
+                    std::fs::write(dir.join("SKILL.md"), "mine").unwrap();
+                }
+            })));
+            let options = SyncOptions {
+                existing_only: true,
+                ..SyncOptions::default()
+            };
+            sync_skills_into(&target, &app, &["claude-user".into()], &options)
+        })
+        .unwrap();
+        assert_eq!(status_of(&outcomes, "s"), SyncStatus::Conflict);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/skills/s/SKILL.md")).unwrap(),
+            "mine"
+        );
     }
 
     #[test]

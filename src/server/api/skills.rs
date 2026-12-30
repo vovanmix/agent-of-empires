@@ -331,6 +331,7 @@ pub async fn sync_skills(
         let options = skills_model::SyncOptions {
             replace: body.replace.into_iter().collect(),
             only: body.directories.into_iter().collect(),
+            ..skills_model::SyncOptions::default()
         };
         skills_model::sync_roots(&known, &app_dir, &body.roots, &body.locations, &options)
     })

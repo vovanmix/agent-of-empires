@@ -619,6 +619,10 @@ impl Instance {
             return;
         };
         crate::session::skills_model::log_sync_outcomes(&self.tool, &outcomes);
+        if self.tool == "opencode" {
+            let outcomes = crate::session::skills_model::refresh_opencode_claude(&home, &app_dir);
+            crate::session::skills_model::log_sync_outcomes(&self.tool, &outcomes);
+        }
     }
 
     fn host_skill_roots(
@@ -1878,6 +1882,45 @@ mod tests {
         inst.sandbox_info = None;
         inst.propagate_managed_skills();
         assert!(copied.is_file());
+
+        crate::session::skills_model::delete_skill(&app_dir, "shared").unwrap();
+        crate::session::skills_model::create_skill(&app_dir, "shared", Some("new")).unwrap();
+        inst.tool = "opencode".into();
+        // The default profile did not move Claude's store; another profile could have done so.
+        for (enabled, sandboxed, refreshed) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            std::fs::write(
+                app_dir.join("config.toml"),
+                format!("[skills]\nauto_propagate = {enabled}\n"),
+            )
+            .unwrap();
+            inst.sandbox_info = sandboxed.then(|| {
+                crate::session::instance::test_helpers::test_sandbox("sandbox-skills", None)
+            });
+            inst.propagate_managed_skills();
+            let content = std::fs::read_to_string(&copied).unwrap();
+            assert_eq!(content.contains("new"), refreshed);
+        }
+        crate::session::skills_model::delete_skill(&app_dir, "shared").unwrap();
+        inst.propagate_managed_skills();
+        assert!(!copied.exists());
+
+        crate::session::skills_model::create_skill(&app_dir, "shared", Some("old")).unwrap();
+        inst.tool = "claude".into();
+        inst.propagate_managed_skills();
+        crate::session::skills_model::delete_skill(&app_dir, "shared").unwrap();
+        crate::session::skills_model::create_skill(&app_dir, "shared", Some("new")).unwrap();
+        write_profile(
+            "moved",
+            "[session.agent_config_dir]\nclaude = \"~/moved\"\n",
+        );
+        inst.tool = "opencode".into();
+        inst.source_profile = "moved".into();
+        inst.propagate_managed_skills();
+        assert!(std::fs::read_to_string(&copied).unwrap().contains("new"));
     }
 
     // The host pre-trust is opt-in and host-only. Both gates are what stop it
