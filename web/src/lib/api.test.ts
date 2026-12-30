@@ -1478,7 +1478,7 @@ describe("createSession", () => {
   it("names the dashboard, whose theme the session starts with", async () => {
     fetchSpy.mockResolvedValueOnce(json({ id: "s1" }));
     await api.createSession(body);
-    expect(lastCall().init?.headers).toMatchObject({ "X-Aoe-Prompt-Origin": "dashboard" });
+    expect(new Headers(lastCall().init?.headers).get("X-Aoe-Prompt-Origin")).toBe("dashboard");
   });
 
   it.each([

@@ -895,8 +895,9 @@ async fn create_and_observe(
     let (state, changes) = tokio::sync::watch::channel((false, false));
     let observation = observe_creation(client, body, epoch, key, changes);
     tokio::pin!(observation);
-    let deadline = tokio::time::sleep(std::time::Duration::from_secs(30 * 60));
-    tokio::pin!(deadline);
+    // The client owns the renewable preparation quiet window. Only bound
+    // reconciliation after its original response becomes unavailable.
+    let mut reconciliation_deadline = None;
     let mut pending = true;
     let mut cancel = false;
     loop {
@@ -910,7 +911,7 @@ async fn create_and_observe(
                     Err(error) => eprintln!("Creation reply unavailable ({error}); reconciling request {key}, never resubmitting"),
                 }
                 state.send_replace((cancel, true));
-                deadline.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
+                reconciliation_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
             }
             result = &mut observation => return result,
             result = &mut signal, if !cancel => {
@@ -919,7 +920,12 @@ async fn create_and_observe(
                 state.send_replace((true, !pending));
                 eprintln!("Cancelling creation {key}; waiting for the Daemon");
             }
-            _ = &mut deadline => bail!("Creation outcome unknown for request {key}; check the Daemon session list before creating again"),
+            _ = async {
+                match reconciliation_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => bail!("Creation outcome unknown for request {key}; check the Daemon session list before creating again"),
         }
     }
 }

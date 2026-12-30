@@ -608,6 +608,58 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
 }
 
 #[tokio::test]
+async fn sandbox_preparation_tcp_and_suggestions_outlive_default_rpc_deadline() {
+    for suggestion in [false, true] {
+        let (arrived, observed) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (base, server) = serve_tcp(move |request| async move {
+            assert!(request
+                .headers()
+                .contains_key(preparation::PREPARATION_KEY_HEADER));
+            arrived.send(()).unwrap();
+            released.await.unwrap();
+            reply(
+                200,
+                [
+                    (RUNTIME_EPOCH_HEADER, "epoch-1"),
+                    (RUNTIME_REVISION_HEADER, "2"),
+                ],
+                if suggestion {
+                    r#"{"started":true}"#
+                } else {
+                    r#"{"outcome":{"lifecycle_generation":2,"profile":"work","target":null}}"#
+                },
+            )
+        })
+        .await;
+        let client = DaemonClient::new(&base, None).unwrap();
+        let pending = tokio::spawn(async move {
+            if suggestion {
+                client
+                    .start_suggestion(&serde_json::json!({}))
+                    .await
+                    .map(|_| ())
+            } else {
+                client
+                    .restart_session("session", &RestartSessionBody::default(), "epoch-1")
+                    .await
+                    .map(|_| ())
+            }
+        });
+        observed.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(DEFAULT_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        release.send(()).unwrap();
+        pending
+            .await
+            .unwrap()
+            .expect("preparation response survives the ordinary deadline");
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn restart_request_encodes_the_session_id_as_one_path_segment() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let base = serve_mutation_once(

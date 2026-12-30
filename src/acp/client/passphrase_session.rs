@@ -195,7 +195,11 @@ pub(super) async fn elevate(
 
 fn login_client(url: impl reqwest::IntoUrl) -> Result<(reqwest::Client, reqwest::Url), HttpError> {
     let url = url.into_url()?;
-    let client = crate::daemon::native_http_client(&url, true).map_err(|_| HttpError::Transport)?;
+    let client = crate::daemon::native_http_client_builder(&url, true)
+        .map_err(|_| HttpError::Transport)?
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|_| HttpError::Transport)?;
     Ok((client, url))
 }
 

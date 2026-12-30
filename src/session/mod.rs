@@ -101,6 +101,7 @@ pub use instance::DestinationContainerDeferred;
 pub use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::MintedLaunch;
+pub use instance::SandboxLaunchRenewal;
 pub use instance::ScheduledPrompt;
 pub use instance::UnwrittenPin;
 pub use instance::{

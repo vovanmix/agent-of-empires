@@ -53,6 +53,7 @@ pub struct LaunchReservation {
     pub revival: Option<RevivalTarget>,
     pub title_lock: crate::session::storage::StorageFlock,
     pub lifecycle_lock: crate::session::storage::StorageFlock,
+    pub renewal: Option<SandboxLaunchRenewal>,
 }
 
 pub struct RevivalTarget {
@@ -70,6 +71,7 @@ pub struct PreparedLaunchReservation {
     pub generation: u64,
     pub(super) revival: Option<RevivalTarget>,
     retired: Option<Option<PrimeRootPublication>>,
+    pub renewal: Option<SandboxLaunchRenewal>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -654,6 +656,7 @@ impl Instance {
             LifecycleOperation::Launch,
             Some(Status::Starting),
         )?;
+        let renewal = self.hold_sandbox_launch_reservation(storage, generation)?;
         let (title_lock, lifecycle_lock) = if promoted_restart && self.is_sandboxed() {
             // Refresh admission without replacing the captured physical restart target.
             drop(lifecycle_lock);
@@ -679,6 +682,7 @@ impl Instance {
                 revival,
                 title_lock,
                 lifecycle_lock,
+                renewal,
             },
             options,
         )
@@ -881,6 +885,7 @@ impl Instance {
             revival,
             title_lock,
             lifecycle_lock,
+            renewal,
         } = reservation;
         if restart {
             if let Err(error) = self.capture_before_restart_in(storage) {
@@ -912,6 +917,7 @@ impl Instance {
             generation,
             revival,
             retired,
+            renewal,
         })
     }
 
@@ -1162,6 +1168,7 @@ impl Instance {
             generation,
             revival,
             retired,
+            renewal: _renewal,
         } = reservation;
         self.launch_created_pane = false;
         let (_title_lock, _lifecycle_lock) =
@@ -3750,6 +3757,7 @@ sandbox = "pane_scoped"
             title_lock: crate::session::acquire_session_title_lock(&inst.id).unwrap(),
             lifecycle_lock: storage.acquire_instance_lifecycle_lock(&inst.id).unwrap(),
             revival: None,
+            renewal: None,
         };
         if daemon_style {
             // Capture on the outgoing row, then launch a reloaded row that inherits it.

@@ -99,7 +99,9 @@ pub use flags::{
     SessionBucket, StartBlocked,
 };
 pub use lifecycle::lifecycle_in_progress_reason;
-pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservationError};
+pub use lifecycle::{
+    LifecycleOperation, LifecycleReservation, LifecycleReservationError, SandboxLaunchRenewal,
+};
 
 #[cfg(test)]
 pub(crate) use identity_sidecar::FAIL_PI_PATH_WRITES;

@@ -19,6 +19,111 @@ use super::*;
 /// and terminal handoff require matching-intent recovery under a new generation.
 pub use aoe_daemon_client::{LifecycleOperation, LifecycleReservation};
 
+/// Keeps only a sandbox Launch's exact durable generation alive. The final owner
+/// wakes the worker on drop; it never joins a possibly blocked storage writer.
+#[derive(Clone)]
+pub struct SandboxLaunchRenewal {
+    _lifetime: std::sync::Arc<LaunchRenewalLifetime>,
+}
+
+struct LaunchRenewalLifetime {
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::mpsc::Sender<()>,
+}
+
+impl Drop for LaunchRenewalLifetime {
+    fn drop(&mut self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+        let _ = self.stop.send(());
+    }
+}
+
+impl SandboxLaunchRenewal {
+    fn start(
+        store: std::sync::Arc<dyn crate::session::SessionStore>,
+        id: String,
+        generation: u64,
+    ) -> Result<Self> {
+        let window = aoe_daemon_client::deadlines::SANDBOX_PREPARATION_WINDOW;
+        let (stop, receiver) = std::sync::mpsc::channel();
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let lifetime = std::sync::Arc::new(LaunchRenewalLifetime {
+            active: active.clone(),
+            stop,
+        });
+        std::thread::Builder::new()
+            .name("aoe-launch-renewal".into())
+            .spawn(move || {
+                while matches!(
+                    receiver.recv_timeout(window / 6),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    match Self::renew(
+                        store.as_ref(),
+                        &id,
+                        generation,
+                        &active,
+                        Instance::SANDBOX_PREPARATION_WINDOW,
+                        Timestamp::now(),
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if active.load(std::sync::atomic::Ordering::Acquire) {
+                                store.lifecycle_ownership_lost();
+                            }
+                            break;
+                        }
+                        Err(error) => {
+                            store.lifecycle_ownership_lost();
+                            tracing::warn!(target: "session.lifecycle", session = %id, %error,
+                                "sandbox launch reservation renewal stopped");
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("failed to start sandbox launch reservation renewal")?;
+        Ok(Self {
+            _lifetime: lifetime,
+        })
+    }
+
+    fn renew(
+        store: &dyn crate::session::SessionStore,
+        id: &str,
+        generation: u64,
+        active: &std::sync::atomic::AtomicBool,
+        window: crate::time::Duration,
+        now: Timestamp,
+    ) -> Result<bool> {
+        if !active.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut renewed = false;
+        store.commit_metadata(&mut |rows, _| {
+            if !active.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            let Some(row) = rows.iter_mut().find(|row| row.id == id) else {
+                return Ok(());
+            };
+            if row.is_sandboxed()
+                && row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
+            {
+                let reservation = row.lifecycle_reservation.as_mut().expect("owned launch");
+                // A silent/blocked renewer cannot resurrect an already expired lease.
+                if now - reservation.at < window {
+                    reservation.at = now;
+                    renewed = true;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(renewed)
+    }
+}
+
 pub(crate) fn lifecycle_busy_reason(operation: LifecycleOperation) -> String {
     if operation == LifecycleOperation::Trash {
         return "in an unfinished Trash transition; retry Trash before another lifecycle action"
@@ -132,7 +237,24 @@ impl Instance {
         if operation != LifecycleOperation::Trash && self.has_pending_trash() {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Trash));
         }
-        let generation = self.next_available_lifecycle_generation(ttl, now)?;
+        // Stop must be able to fence a sandbox hook that outlives the request to stop it.
+        // Handoffs, host launches and unrelated lifecycle work keep their existing admission.
+        let supersedes_launch = operation == LifecycleOperation::Stop
+            && self.is_sandboxed()
+            && self.status != Status::Creating
+            && self.terminal_handoff.is_none()
+            && self.pending_attach_move.is_none()
+            && self.lifecycle_reservation_is_owned(
+                LifecycleOperation::Launch,
+                self.lifecycle_generation,
+            );
+        let generation = if supersedes_launch {
+            self.lifecycle_generation
+                .checked_add(1)
+                .ok_or(LifecycleReservationError::GenerationOverflow)?
+        } else {
+            self.next_available_lifecycle_generation(ttl, now)?
+        };
         self.lifecycle_generation = generation;
         self.failed_purge = None;
         self.lifecycle_reservation = Some(LifecycleReservation {
@@ -639,6 +761,29 @@ impl Instance {
         Ok(generation)
     }
 
+    /// Retain this guard from acquisition through hooks, store copies and the final commit.
+    /// Host launches and non-Launch operations keep their ordinary, non-renewing TTL.
+    pub fn hold_sandbox_launch_reservation(
+        &self,
+        storage: &dyn crate::session::SessionStore,
+        generation: u64,
+    ) -> Result<Option<SandboxLaunchRenewal>> {
+        if !self.is_sandboxed() {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            self.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
+            LifecycleReservationError::Superseded
+        );
+        let renewal = SandboxLaunchRenewal::start(
+            storage.lifecycle_renewal_store()?,
+            self.id.clone(),
+            generation,
+        )?;
+        storage.lifecycle_lease_started(&self.id, generation);
+        Ok(Some(renewal))
+    }
+
     pub fn finish_lifecycle_status(
         &mut self,
         operation: LifecycleOperation,
@@ -1017,6 +1162,267 @@ impl Instance {
 mod tests {
     use super::*;
 
+    fn sandbox_renewal_fixture() -> Result<(crate::session::Storage, Instance, u64, Timestamp)> {
+        let storage = crate::session::Storage::new_unwatched("default")?;
+        let mut row = Instance::new("renewed launch", "/tmp");
+        row.source_profile = "default".into();
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "test-image", "container_name": "renewed-launch"
+        }))?);
+        let now = Timestamp::now();
+        let generation = row.try_acquire_lifecycle_reservation(
+            LifecycleOperation::Launch,
+            Instance::LIFECYCLE_RESERVATION_TTL,
+            now,
+        )?;
+        storage.update(|rows, _| {
+            *rows = vec![row.clone()];
+            Ok(())
+        })?;
+        Ok((storage, row, generation, now))
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sandbox_launch_renewal_outlives_original_window_until_last_work_owner_drops() -> Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (storage, row, generation, now) = sandbox_renewal_fixture()?;
+        let owned = crate::session::SessionStore::lifecycle_renewal_store(&storage)?;
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (stop, receiver) = std::sync::mpsc::channel();
+        let first = SandboxLaunchRenewal {
+            _lifetime: std::sync::Arc::new(LaunchRenewalLifetime {
+                active: active.clone(),
+                stop,
+            }),
+        };
+        let work = first.clone();
+        drop(first);
+        let window = crate::time::Duration::milliseconds(60);
+        // Inject time across two original windows, as hooks and then a durable copy run.
+        for step in 1..=12 {
+            assert!(SandboxLaunchRenewal::renew(
+                owned.as_ref(),
+                &row.id,
+                generation,
+                &active,
+                window,
+                now + crate::time::Duration::milliseconds(step * 10),
+            )?);
+        }
+        let last = storage.load()?.remove(0).lifecycle_reservation.unwrap();
+        assert_eq!(last.at, now + window * 2);
+        storage.update(|rows, _| {
+            let stored = &mut rows[0];
+            stored.merge_from_tui(&row);
+            stored.merge_post_start(&row);
+            let mut edited = row.clone();
+            edited.pinned_at = Some(now);
+            stored.merge_user_action_diff(&row, &edited);
+            assert_eq!(
+                stored.try_acquire_lifecycle_reservation(
+                    LifecycleOperation::Capture,
+                    Instance::LIFECYCLE_RESERVATION_TTL,
+                    now + Instance::SANDBOX_PREPARATION_WINDOW,
+                ),
+                Err(LifecycleReservationError::Busy(LifecycleOperation::Launch)),
+                "stale metadata edits must not roll the renewed lease back to its original expiry"
+            );
+            Ok(())
+        })?;
+        drop(work);
+        assert_eq!(receiver.try_recv(), Ok(()));
+        assert!(!SandboxLaunchRenewal::renew(
+            owned.as_ref(),
+            &row.id,
+            generation,
+            &active,
+            window,
+            last.at + crate::time::Duration::milliseconds(10),
+        )?);
+        assert_eq!(
+            storage.load()?[0].lifecycle_reservation.as_ref(),
+            Some(&last)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sandbox_launch_renewal_writes_while_launch_owns_outer_locks() -> Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (storage, row, generation, now) = sandbox_renewal_fixture()?;
+        let owned = crate::session::SessionStore::lifecycle_renewal_store(&storage)?;
+        let title = crate::session::acquire_session_title_lock(&row.id)?;
+        let lifecycle = storage.acquire_instance_lifecycle_lock(&row.id)?;
+        // Image work retains this shared transition while hooks release it entirely.
+        let transition = storage.acquire_write_transition()?;
+        let (written, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let outcome = SandboxLaunchRenewal::renew(
+                owned.as_ref(),
+                &row.id,
+                generation,
+                &std::sync::atomic::AtomicBool::new(true),
+                crate::time::Duration::milliseconds(60),
+                now + crate::time::Duration::milliseconds(10),
+            );
+            let _ = written.send(outcome);
+        });
+        let outcome = result.recv_timeout(std::time::Duration::from_secs(1));
+        // Release before asserting/joining so an accidental lifecycle-lock wait cannot wedge CI.
+        drop(transition);
+        drop(lifecycle);
+        drop(title);
+        worker.join().expect("renewal worker panicked");
+        assert!(outcome.context("renewal waited for its own launch's outer locks")??);
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sandbox_launch_renewal_cannot_revive_after_silence_supersession_or_stop() -> Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let window = crate::time::Duration::milliseconds(60);
+        for (supersedes, released) in [
+            (None, false),
+            (Some(LifecycleOperation::Launch), false),
+            (Some(LifecycleOperation::Stop), false),
+            (Some(LifecycleOperation::Stop), true),
+        ] {
+            let (storage, row, generation, now) = sandbox_renewal_fixture()?;
+            let active = std::sync::atomic::AtomicBool::new(true);
+            let at = if let Some(operation) = supersedes {
+                storage.update(|rows, _| {
+                    let row = &mut rows[0];
+                    // Stop supersedes the live lease; a new launch can acquire only after release.
+                    if operation == LifecycleOperation::Launch {
+                        row.release_lifecycle_reservation_if_owned(
+                            LifecycleOperation::Launch,
+                            generation,
+                        );
+                    }
+                    let next = row.try_acquire_lifecycle_reservation(
+                        operation,
+                        Instance::LIFECYCLE_RESERVATION_TTL,
+                        now + window / 6,
+                    )?;
+                    if released {
+                        row.release_lifecycle_reservation_if_owned(operation, next);
+                    }
+                    Ok(())
+                })?;
+                now + window / 3
+            } else {
+                now + window
+            };
+            let before = storage.load()?.remove(0);
+            assert!(!SandboxLaunchRenewal::renew(
+                &storage, &row.id, generation, &active, window, at,
+            )?);
+            let after = storage.load()?.remove(0);
+            assert_eq!(after.lifecycle_generation, before.lifecycle_generation);
+            assert_eq!(after.lifecycle_reservation, before.lifecycle_reservation);
+            if supersedes.is_none() {
+                // A genuinely silent owner can be recovered; later renewals still cannot return it.
+                let recovered_at = now + Instance::SANDBOX_PREPARATION_WINDOW;
+                storage.update(|rows, _| {
+                    let recovered = &mut rows[0];
+                    assert!(recovered.clear_expired_lifecycle_reservation(
+                        Instance::LIFECYCLE_RESERVATION_TTL,
+                        recovered_at,
+                    ));
+                    recovered.try_acquire_lifecycle_reservation(
+                        LifecycleOperation::Launch,
+                        Instance::LIFECYCLE_RESERVATION_TTL,
+                        recovered_at,
+                    )?;
+                    Ok(())
+                })?;
+                assert!(!SandboxLaunchRenewal::renew(
+                    &storage,
+                    &row.id,
+                    generation,
+                    &active,
+                    window,
+                    recovered_at + window / 6,
+                )?);
+                assert!(storage.load()?[0]
+                    .lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation + 1));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sandbox_launch_renewal_refuses_a_replaced_storage_root() -> Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (storage, row, generation, now) = sandbox_renewal_fixture()?;
+        let owned = crate::session::SessionStore::lifecycle_renewal_store(&storage)?;
+        let root = storage.sessions_path().parent().unwrap();
+        std::fs::rename(root, root.with_file_name("retained-default"))?;
+        std::fs::create_dir(root)?;
+        storage.update(|rows, _| {
+            *rows = vec![row.clone()];
+            Ok(())
+        })?;
+        assert!(SandboxLaunchRenewal::renew(
+            owned.as_ref(),
+            &row.id,
+            generation,
+            &std::sync::atomic::AtomicBool::new(true),
+            crate::time::Duration::milliseconds(60),
+            now + crate::time::Duration::milliseconds(10),
+        )
+        .is_err());
+        assert_eq!(
+            storage.load()?[0].lifecycle_reservation,
+            row.lifecycle_reservation
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_stop_supersession_preserves_unrelated_reservation_ttls() -> Result<()> {
+        let now = Timestamp::now();
+        for (sandboxed, operation) in [
+            (false, LifecycleOperation::Launch),
+            (true, LifecycleOperation::Stop),
+            (true, LifecycleOperation::Capture),
+            (true, LifecycleOperation::Launch),
+        ] {
+            let mut row = Instance::new("unrelated lease", "/tmp");
+            if sandboxed && operation == LifecycleOperation::Launch {
+                // Creation cancellation remains the creation service's own protocol.
+                row.status = Status::Creating;
+            }
+            if sandboxed {
+                row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+                    "enabled": true, "image": "test-image", "container_name": "unrelated"
+                }))?);
+            }
+            row.try_acquire_lifecycle_reservation(
+                operation,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                now,
+            )?;
+            assert_eq!(
+                row.try_acquire_lifecycle_reservation(
+                    LifecycleOperation::Stop,
+                    Instance::LIFECYCLE_RESERVATION_TTL,
+                    now,
+                ),
+                Err(LifecycleReservationError::Busy(operation))
+            );
+            assert_eq!(
+                row.has_fresh_lifecycle_reservation(now + Instance::LIFECYCLE_RESERVATION_TTL),
+                sandboxed && operation == LifecycleOperation::Launch,
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn refused_restart_restores_the_last_launch() {
         let mut before = Instance::new("pinned", "/tmp");
@@ -1151,7 +1557,7 @@ mod tests {
                     Instance::LIFECYCLE_RESERVATION_TTL,
                     now,
                 );
-                if protected {
+                if protected && contender != LifecycleOperation::Stop {
                     assert_eq!(
                         outcome,
                         Err(LifecycleReservationError::Busy(LifecycleOperation::Launch))
@@ -1172,7 +1578,7 @@ mod tests {
                 assert!(!owner.clear_expired_lifecycle_reservation(longer, expired));
                 assert_eq!(
                     owner.try_acquire_lifecycle_reservation(
-                        LifecycleOperation::Stop,
+                        LifecycleOperation::Capture,
                         longer,
                         expired,
                     ),

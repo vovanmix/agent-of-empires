@@ -2,6 +2,14 @@
   "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
+      "id": "connectivity.preparation-liveness",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/lib/preparationFetch.test.ts", "src/lib/api.test.ts"],
+      "components": ["web/src/lib/preparationFetch.ts", "web/src/lib/api.ts"],
+      "notes": "Preparation keeps one original POST pending while only its own advancing heartbeat extends the quiet window. Short injected windows cover continued liveness, missing/unrelated/frozen progress, changed epoch/profile and caller cancellation. No real multi-minute wait is exercised."
+    },
+    {
       "id": "acp.pane-approval",
       "kind": "vitest",
       "risk": "high",

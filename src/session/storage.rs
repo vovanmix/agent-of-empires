@@ -1402,10 +1402,11 @@ impl SessionsFileCache {
     }
 }
 
+#[derive(Clone)]
 pub struct Storage {
     profile: String,
     sessions_path: PathBuf,
-    files: Option<Box<ProfileFiles>>,
+    files: Option<Arc<ProfileFiles>>,
     save_lock: Arc<Mutex<()>>,
     /// Dispatch successful in-process writes to file-watch subscribers.
     file_watch: Arc<FileWatchService>,
@@ -1489,6 +1490,14 @@ pub(super) fn retry_deferred_lifecycle_release(
 
 pub trait SessionStore: Send + Sync {
     fn storage(&self) -> &Storage;
+    /// Retain the same anchored store while synchronous launch work releases its outer locks.
+    fn lifecycle_renewal_store(&self) -> Result<Arc<dyn SessionStore>> {
+        Ok(Arc::new(self.storage().bound_clone()?))
+    }
+    /// Bind an optional preparation observer to the generation it must prove live.
+    fn lifecycle_lease_started(&self, _id: &str, _generation: u64) {}
+    /// Stop reporting preparation once its exact lifecycle ownership is no longer proven.
+    fn lifecycle_ownership_lost(&self) {}
     fn load(&self) -> Result<Vec<Instance>>;
     fn check_available(&self) -> Result<()>;
     fn configuration(&self, profile: Option<&str>) -> Result<super::config::Config>;
@@ -2138,7 +2147,7 @@ impl Storage {
 
         Ok(Self {
             profile: profile_name,
-            files: Some(Box::new(ProfileFiles::open(&sessions_path, policy)?)),
+            files: Some(Arc::new(ProfileFiles::open(&sessions_path, policy)?)),
             sessions_path,
             save_lock,
             file_watch,
@@ -2148,6 +2157,20 @@ impl Storage {
     /// [`Storage::open`] without file-watch subscriptions.
     pub fn open_unwatched(profile: &str) -> Result<Self> {
         Self::open(profile, FileWatchService::noop())
+    }
+
+    /// Pin an unbound local handle before moving it to a lifecycle renewal worker.
+    /// Already-bound handles share their immutable directory/data-file anchors.
+    fn bound_clone(&self) -> Result<Self> {
+        let mut storage = self.clone();
+        if storage.files.is_none() {
+            storage.files = Some(Arc::new(ProfileFiles::open(
+                &storage.sessions_path,
+                ProfileRootPolicy::Canonical,
+            )?));
+        }
+        storage.verify_bound_profile()?;
+        Ok(storage)
     }
 
     /// Serialize launch/restart and explicit resume-target mutation for one

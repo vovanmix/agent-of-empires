@@ -2612,21 +2612,19 @@ mod tests {
         let project = root.path().join("project");
         std::fs::create_dir(&project)?;
         let store = Storage::new_unwatched("default")?;
-        let mut raw = serde_json::to_value(Instance::new("expired", project.to_str().unwrap()))?;
+        let mut raw = serde_json::to_value(Instance::new("superseded", project.to_str().unwrap()))?;
         raw["tool"] = "codex".into();
         raw["command"] = "codex".into();
         raw["source_profile"] = "default".into();
         raw["sandbox_info"] = serde_json::json!({
-            "enabled": true, "image": "test-image", "container_name": "expired",
+            "enabled": true, "image": "test-image", "container_name": "superseded",
         });
         let mut stale: Instance = serde_json::from_value(raw)?;
         stale.source_profile = store.profile().into();
         let generation = stale.try_acquire_lifecycle_reservation(
             LifecycleOperation::Launch,
             Instance::LIFECYCLE_RESERVATION_TTL,
-            Timestamp::now()
-                - Instance::SANDBOX_PREPARATION_WINDOW
-                - crate::time::Duration::seconds(1),
+            Timestamp::now(),
         )?;
         store.update(|rows, _| {
             rows.push(stale.clone());
@@ -2658,7 +2656,7 @@ mod tests {
         );
         assert!(
             !effect.exists(),
-            "an expired launch brought up a container after Stop"
+            "a superseded live launch brought up a container after Stop"
         );
         let stopped = store.load()?;
         assert_eq!(stopped[0].status, Status::Stopped);

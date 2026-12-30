@@ -41,6 +41,7 @@ pub(crate) mod plugin_prompts;
 pub(crate) mod plugin_push;
 pub mod plugin_session_api;
 pub mod plugin_status;
+pub(crate) mod preparation;
 pub mod principal;
 #[cfg(test)]
 mod publication_recovery_tests;

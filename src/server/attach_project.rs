@@ -318,7 +318,7 @@ fn unconfirmed(id: &str, error: &anyhow::Error) -> AttachError {
 async fn turn_in_flight(state: &Arc<AppState>, id: &str) -> Result<bool, AttachError> {
     let supervisor = Arc::clone(&state.acp_supervisor);
     let id = id.to_owned();
-    tokio::task::spawn_blocking(move || supervisor.has_in_flight_turn(&id))
+    crate::server::preparation::spawn_blocking(move || supervisor.has_in_flight_turn(&id))
         .await
         .map_err(|error| AttachError::Rejected(error.into()))
 }
@@ -367,7 +367,7 @@ where
     let profile = profile.to_owned();
     let id = id.to_owned();
     let failure_profile = profile.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         let store =
             super::session_store::NativeSessionStore::open(worker_state, &profile, Some(id))?;
         action(&store)

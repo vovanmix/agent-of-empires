@@ -2320,7 +2320,14 @@ fn discard_superseded_handoff_in(
             .ok_or(crate::session::SessionGone)?;
         anyhow::ensure!(
             row.lifecycle_generation == current.lifecycle_generation
-                && row.lifecycle_reservation == current.lifecycle_reservation
+                && row
+                    .lifecycle_reservation
+                    .as_ref()
+                    .map(|lease| (lease.op, lease.generation))
+                    == current
+                        .lifecycle_reservation
+                        .as_ref()
+                        .map(|lease| (lease.op, lease.generation))
                 && row.terminal_handoff.as_ref().is_some_and(|pending| {
                     pending.id == intent_id && pending.generation == intent.generation
                 }),

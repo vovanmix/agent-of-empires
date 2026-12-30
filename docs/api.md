@@ -1045,6 +1045,26 @@ installs it: `aoe acp doctor --fix --adapter @aoe:<adapter>` for a pinned adapte
 a plugin's adapter installs is decided when the Session starts or by `doctor --fix`;
 see [Structured view troubleshooting](structured-view/troubleshooting.md).
 
+## Preparation liveness
+
+Clients may send `AoE-Preparation-Key: <unique-key>` on a creation, launch, restart,
+terminal/tool preparation, sandbox login, or suggestion start request. Keep the
+original request pending: the key does not make the action idempotent and polling
+must not resend it. Creation's `idempotency_key` remains a separate contract.
+
+`GET /api/preparations/{key}` is an authenticated, non-cached lookup scoped to the
+same caller, served profile and Daemon epoch. While that request owns active work,
+it returns `epoch`, `profile`, `operation` (the original request path) and an
+advancing `revision`. A missing, finished or superseded operation returns 404.
+It exposes neither hook output nor login credentials. Keys and progress are
+memory-only and disappear when the Daemon restarts.
+
+Native and dashboard preparation clients use a 30-minute **quiet window**, not a
+maximum runtime. Only a matching operation's advancing revision renews that wait;
+a healthy Daemon, an unchanged revision or another request's progress does not.
+A lost reply remains an unknown outcome, not permission to repeat the action.
+Clients without a preparation key retain their own request timeout policy.
+
 ## POST /api/sessions
 
 Create a session. The web dashboard uses this endpoint for the new-session
@@ -1112,8 +1132,9 @@ A `--tool` or `--cmd` naming an agent whose dev plugin `--remote` holds is
 refused with `400 agent_unavailable` and that cause.
 A terminal creation with `cli` runs creation hooks and finishes **Stopped**, without
 launching the agent. Launch is a separate epoch-checked request. The CLI client
-allows up to 30 minutes for creation and launch, including host hooks. Requests without
-`cli` keep the existing lifecycle. `GET /api/runtime` advertises `cli_creation: true`;
+waits while its creation or launch reports liveness, giving up after a 30-minute
+quiet window. Repository `on_create` and `on_launch` hooks have no time limit.
+Requests without `cli` keep the existing lifecycle. `GET /api/runtime` advertises `cli_creation: true`;
 clients must require it before sending CLI intent to avoid an older Daemon ignoring it.
 `cli_no_sandbox: true` means the Daemon honours `cli.no_sandbox`.
 Concurrent CLI requests with the same title and working directory cannot create duplicates.

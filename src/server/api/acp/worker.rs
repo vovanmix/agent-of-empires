@@ -96,7 +96,7 @@ pub(in crate::server::api) async fn rate_limit_resume_probe(
 ) -> Option<Timestamp> {
     let store = Arc::clone(&state.acp_event_store);
     let id_for_probe = id.to_string();
-    tokio::task::spawn_blocking(move || {
+    crate::server::preparation::spawn_blocking(move || {
         let park = store.rate_limit_park(&id_for_probe);
         rate_limit_resume_marker_resets_at(park.as_ref(), Timestamp::now())
     })
@@ -402,9 +402,12 @@ pub async fn restart_acp(
     };
     let work = state.runtime.work.clone();
     match work
-        .run("server.acp.restart", async move {
-            restart_acp_inner(state, id, req).await
-        })
+        .run(
+            "server.acp.restart",
+            crate::server::preparation::scope_current(async move {
+                restart_acp_inner(state, id, req).await
+            }),
+        )
         .await
     {
         Ok(response) => response,
@@ -753,7 +756,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             .into_response();
     }
     // A worker can retire on a rate limit while restart is settling its stop.
-    let park = match tokio::task::spawn_blocking({
+    let park = match crate::server::preparation::spawn_blocking({
         let (state, id) = (state.clone(), id.clone());
         move || {
             state.acp_supervisor.flush_events();
@@ -1184,7 +1187,9 @@ async fn stop_acp_worker_inner(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let probe_id = id.clone();
-    let record = tokio::task::spawn_blocking(move || worker_registry::load_strict(&probe_id)).await;
+    let record =
+        crate::server::preparation::spawn_blocking(move || worker_registry::load_strict(&probe_id))
+            .await;
     let record = match record {
         Ok(Ok(Some(record))) => record,
         Ok(Ok(None))
@@ -1321,7 +1326,7 @@ pub async fn list_acp_launches(
         }
     }
     let registry = state.acp_supervisor.registry_snapshot().await;
-    let launches = tokio::task::spawn_blocking(move || {
+    let launches = crate::server::preparation::spawn_blocking(move || {
         let path_tools = registry
             .agents
             .iter()
@@ -1343,7 +1348,7 @@ pub async fn list_acp_launches(
 
 /// `GET /api/acp/option-catalog`: config options each agent last advertised.
 pub async fn get_option_catalog() -> impl IntoResponse {
-    let catalog = tokio::task::spawn_blocking(crate::acp::option_catalog::load)
+    let catalog = crate::server::preparation::spawn_blocking(crate::acp::option_catalog::load)
         .await
         .unwrap_or_default();
     Json(catalog).into_response()
@@ -1420,7 +1425,7 @@ async fn persist_agent_switch(
     let id = id.to_owned();
     let target = target.to_owned();
     let model = model.map(str::to_owned);
-    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
         store.commit(&mut |rows, _| {
             let instance = rows
                 .iter_mut()
@@ -1674,7 +1679,7 @@ async fn persist_provider_switch(
     use crate::session::SessionStore;
     let expected = expected.clone();
     let provider = provider.to_owned();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
         let _lifecycle = store
             .storage()
             .acquire_instance_lifecycle_lock(&expected.id)?;

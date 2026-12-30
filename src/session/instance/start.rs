@@ -243,6 +243,8 @@ impl Instance {
             )?
         };
 
+        let _renewal = self.hold_sandbox_launch_reservation(storage, generation)?;
+
         // Hooks may invoke aoe; retain the token, not the flocks, across them.
         drop(lifecycle_lock);
         drop(title_lock);

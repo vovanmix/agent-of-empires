@@ -82,7 +82,7 @@ pub async fn ensure_tool(
         return crate::server::api::session_not_found();
     };
     let worker_state = state.clone();
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let result = crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
         let native = crate::server::session_store::NativeSessionStore::open(
             worker_state.clone(),
             &instance.source_profile,
@@ -129,7 +129,7 @@ pub async fn ensure_tool(
     drop(namespace);
     let result = match result {
         Ok((tool, None, instance, target)) => {
-            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
                 tool.wait_until_ready()?;
                 Ok((tool, None, instance, target))
             })
@@ -411,7 +411,7 @@ pub async fn terminal_attach_target(
             Ok(lock) => {
                 let (state, selected) = (state.clone(), selected.clone());
                 let guards = (namespace.clone(), lock);
-                tokio::task::spawn_blocking(move || {
+                crate::server::preparation::spawn_blocking(move || {
                     let _guards = guards;
                     observe_terminal_attach_target(&state, &selected)
                 })
@@ -749,7 +749,7 @@ pub(super) async fn agent_target_response(
         return StatusCode::BAD_REQUEST.into_response();
     }
     if resume_outcome.is_some() {
-        instance = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        instance = match crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
             instance.wait_for_pane_ready()?;
             Ok(instance)
         })
@@ -764,7 +764,7 @@ pub(super) async fn agent_target_response(
     let lock = state.instance_lock(id).await;
     let guard = lock.lock().await;
     let worker_state = state.clone();
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let result = crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore;
         let native = crate::server::session_store::NativeSessionStore::open(
             worker_state,
@@ -995,7 +995,7 @@ pub async fn ensure_terminal(
         return crate::server::api::session_not_found();
     };
     let worker_state = state.clone();
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let result = crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
         let native = crate::server::session_store::NativeSessionStore::open(
             worker_state,
             &instance.source_profile,

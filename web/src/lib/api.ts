@@ -49,6 +49,7 @@ import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
 import { notifyTelemetryConsent } from "./telemetryConsentEvents";
 import { newRandomId } from "./randomId";
+import { preparationFetch as fetch } from "./preparationFetch";
 
 type Payload = Record<string, unknown>;
 
