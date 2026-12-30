@@ -1283,7 +1283,6 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
     for extra in [
         "key = \"x\"\n",
         "oneshot_gate = \"x\"\n",
-        "fullscreen_probe = \"x\"\n",
         "native_config_agent = \"x\"\n",
     ] {
         let body = PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}"));
@@ -1429,11 +1428,21 @@ fn agent_profile_startup_banner_needs_api_75_and_is_bounded() {
     let want = "startup_banner requires api_version >= 75";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
     let mut cases = vec![(lines(0), "startup_banner"), (lines(33), "startup_banner")];
-    for bad in ["", "(unclosed", "a\\u001b", &"é".repeat(129)] {
+    for bad in ["", "a\\u001b", &"é".repeat(129)] {
         cases.push((format!("{{ lines = [\"{bad}\"] }}"), "startup_banner.lines"));
         let gated = format!("{{ gate = \"{bad}\", lines = [\"a\"] }}");
         cases.push((gated, "startup_banner.gate"));
     }
+    cases.extend([
+        (
+            "{ lines = [\"a\", \"(unclosed\"] }".into(),
+            "startup_banner.lines has an invalid pattern `(unclosed`: error: unclosed group",
+        ),
+        (
+            "{ gate = \"(unclosed\", lines = [\"a\"] }".into(),
+            "startup_banner.gate has an invalid pattern `(unclosed`: error: unclosed group",
+        ),
+    ]);
     for (banner, want) in cases {
         let errors = invalid(75, &with(&banner));
         assert!(
@@ -2803,7 +2812,7 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
 }
 
 #[test]
-fn sandbox_layers_cannot_inject_build_instructions_and_need_api_75() {
+fn sandbox_layers_cannot_inject_build_instructions_and_need_api_76() {
     let body = |layer: &str| {
         format!(
             "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
@@ -2812,11 +2821,11 @@ fn sandbox_layers_cannot_inject_build_instructions_and_need_api_75() {
     };
     let valid = body("run = [[\"sh\", \"-c\", \"a | b\"]]\nenv = { PATH = \"/opt/bin:${PATH}\" }");
     assert_eq!(
-        parse(75, &valid).agent_integrations[0].sandbox_layers.len(),
+        parse(76, &valid).agent_integrations[0].sandbox_layers.len(),
         1
     );
-    let gated = "sandbox_layers requires api_version >= 75";
-    assert!(invalid(74, &valid).iter().any(|m| m.contains(gated)));
+    let gated = "sandbox_layers requires api_version >= 76";
+    assert!(invalid(75, &valid).iter().any(|m| m.contains(gated)));
 
     for (bad, want) in [
         ("", "must hold run or env"),
@@ -2827,7 +2836,52 @@ fn sandbox_layers_cannot_inject_build_instructions_and_need_api_75() {
         ("env = { A = 'x\" B=\"y' }", "env[\"A\"]"),
         ("env = { A = 'x\\' }", "env[\"A\"]"),
     ] {
-        let errors = invalid(75, &body(bad));
+        let errors = invalid(76, &body(bad));
         assert!(errors.iter().any(|m| m.contains(want)), "{bad}: {errors:?}");
     }
+}
+
+#[test]
+fn either_generation_yolo_requires_api_76_and_flat_arms() {
+    let body = "[[agent_integrations]]\ntool = \"opencode\"\ncommand = \"opencode\"\n\
+                [agent_integrations.launch]\noneshot_flag = \"run\"\n\
+                [agent_integrations.launch.yolo]\nkind = \"either_generation\"\n\
+                legacy_help_flag = \"--fork\"\n\
+                [agent_integrations.launch.yolo.legacy]\nkind = \"env\"\nkey = \"PERM\"\nvalue = \"1\"\n\
+                [agent_integrations.launch.yolo.current]\nkind = \"flag\"\nflag = \"--auto\"\n";
+    let manifest = parse(76, body);
+    let launch = manifest.agent_integrations[0].launch.as_ref().unwrap();
+    assert!(matches!(
+        launch.yolo,
+        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::EitherGeneration { .. })
+    ));
+    assert_eq!(
+        launch
+            .yolo
+            .as_ref()
+            .and_then(|yolo| yolo.legacy_help_flag()),
+        Some("--fork")
+    );
+    assert_eq!(launch.oneshot_flag.as_deref(), Some("run"));
+    assert!(invalid(75, body)
+        .iter()
+        .any(|m| m.contains("either_generation requires api_version >= 76")));
+    let nested = body.replace(
+        "kind = \"flag\"\nflag = \"--auto\"",
+        "kind = \"either_generation\"\n[agent_integrations.launch.yolo.current.legacy]\nkind = \"flag\"\nflag = \"-a\"\n[agent_integrations.launch.yolo.current.current]\nkind = \"flag\"\nflag = \"--auto\"",
+    );
+    assert!(invalid(76, &nested)
+        .iter()
+        .any(|m| m.contains("launch.yolo is invalid")));
+    let bad_marker = body.replace(
+        "legacy_help_flag = \"--fork\"",
+        "legacy_help_flag = \"fork\"",
+    );
+    assert!(invalid(76, &bad_marker)
+        .iter()
+        .any(|m| m.contains("launch.yolo is invalid")));
+    let bad_subcommand = body.replace("oneshot_flag = \"run\"", "oneshot_flag = \"run -x\"");
+    assert!(invalid(76, &bad_subcommand)
+        .iter()
+        .any(|m| m.contains("oneshot_flag")));
 }

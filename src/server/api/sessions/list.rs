@@ -50,7 +50,6 @@ pub(crate) async fn project_sessions(
     building_images: &std::collections::BTreeSet<String>,
 ) -> Vec<SessionResponse> {
     let instances = state.instances.read().await;
-    let probes = crate::json_probe::Memo::default();
     // Every positional overlay shares this filtered view.
     let scoped_instances: Vec<&Instance> = instances
         .iter()
@@ -98,7 +97,6 @@ pub(crate) async fn project_sessions(
             let mut session = session_response_from_instance_with_plan(
                 &acp_registry,
                 inst,
-                &probes,
                 plan_summary,
                 acp_worker_state,
                 (next_wakeup_at, next_wakeup_reason),
@@ -286,8 +284,7 @@ pub(crate) async fn project_sessions(
                 }
                 None => profile,
             };
-            resp.agent_profile =
-                crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
+            resp.agent_profile = crate::acp::agent_profiles::to_wire(&profile);
         } else if crate::acp::agent_profiles::resolve_undeclared(agent_key).is_none() {
             // A terminal row's tool a plugin declares: a custom agent of that name shadows it.
             let (session_cfg, _) =
@@ -298,8 +295,7 @@ pub(crate) async fn project_sessions(
                 agent_key,
                 session_cfg,
             );
-            resp.agent_profile =
-                crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
+            resp.agent_profile = crate::acp::agent_profiles::to_wire(&profile);
         }
         // Only a terminal session that could switch needs the setting resolved.
         if resp.acp_capable && !inst.is_structured() {

@@ -710,7 +710,7 @@ mod tests {
         .unwrap();
         crate::session::test_support::install_agent_plugin(
             "acme.helper",
-            "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"0.1.0\"\napi_version = 75\n\
+            "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"0.1.0\"\napi_version = 76\n\
              [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
              [[agent_integrations.sandbox_layers]]\nrun = [[\"install-helper\"]]\n",
         );
