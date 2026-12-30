@@ -52,7 +52,7 @@ export function preparationFetch(
   );
   const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
   if ((globalThis.location && url.origin !== globalThis.location.origin) || !isPreparation(url.pathname, method)) {
-    return globalThis.fetch(input, init);
+    return init === undefined ? globalThis.fetch(input) : globalThis.fetch(input, init);
   }
   const key = newRandomId();
   const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));

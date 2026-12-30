@@ -40,13 +40,7 @@ pub async fn get_recent_projects() -> Json<RecentProjectsResponse> {
 /// `worker_states` and `building_images` are the caller's snapshot, so the projection reads exactly what the caller recorded.
 pub(crate) async fn project_sessions(
     state: &Arc<AppState>,
-    worker_states: &std::collections::HashMap<
-        String,
-        (
-            crate::daemon::AcpWorkerState,
-            Option<crate::daemon::AcpWorkerStart>,
-        ),
-    >,
+    worker_states: &std::collections::HashMap<String, crate::acp::supervisor::WorkerSnapshot>,
     building_images: &std::collections::BTreeSet<String>,
 ) -> Vec<SessionResponse> {
     let instances = state.instances.read().await;
@@ -90,10 +84,11 @@ pub(crate) async fn project_sessions(
             } else {
                 None
             };
-            let (acp_worker_state, acp_worker_start) = worker_states
-                .get(&inst.id)
-                .cloned()
-                .unwrap_or((crate::daemon::AcpWorkerState::Absent, None));
+            let worker = worker_states.get(&inst.id);
+            let acp_worker_state = worker
+                .map(|worker| worker.state)
+                .unwrap_or(crate::daemon::AcpWorkerState::Absent);
+            let native_parent_id = worker.and_then(|worker| worker.native_session_id.as_deref());
             let mut session = session_response_from_instance_with_plan(
                 &acp_registry,
                 inst,
@@ -102,7 +97,7 @@ pub(crate) async fn project_sessions(
                 (next_wakeup_at, next_wakeup_reason),
                 active_monitor,
             );
-            session.acp_worker_start = acp_worker_start;
+            session.acp_worker_start = worker.and_then(|worker| worker.start.clone());
             session.sandbox_image_building = building_images.contains(&inst.id);
             // The last look may be older than the build, which counts as use.
             if !session.sandbox_image_building {
@@ -122,10 +117,13 @@ pub(crate) async fn project_sessions(
                 }));
             }
             if structured_live {
-                // Children work only under a running worker; stopped sessions
-                // skip the scan.
-                if acp_worker_state == crate::daemon::AcpWorkerState::Running {
-                    let mut active = state.acp_event_store.active_subagents(&inst.id);
+                // Only a running worker's live native identity can own active children.
+                if let (crate::daemon::AcpWorkerState::Running, Some(native_parent_id)) =
+                    (acp_worker_state, native_parent_id)
+                {
+                    let mut active = state
+                        .acp_event_store
+                        .active_subagents(&inst.id, native_parent_id);
                     session.subagents_total = active.len();
                     session.subagents = active
                         .split_off(active.len().saturating_sub(5))
@@ -1529,6 +1527,7 @@ mod workspace_ordering_tests {
 
     fn mock_response(id: &str, project_path: &str, branch: Option<&str>) -> SessionResponse {
         SessionResponse {
+            agent_launch_at: None,
             agent_pane: Default::default(),
             auxiliary: Vec::new(),
             acp_provider: None,

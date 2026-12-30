@@ -1756,7 +1756,11 @@ impl SessionStore for Storage {
     }
 
     fn commit(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.update(mutation)
+        if self.files.is_some() {
+            self.update_complete(mutation)
+        } else {
+            self.update(mutation)
+        }
     }
 
     fn commit_sandbox_checkpoint(
