@@ -32,6 +32,9 @@ const SUCCESS_WITHOUT_CREDENTIAL: &str =
     "the client reported success but the shared credential holds none";
 const SUCCESS_WITHOUT_NEW_CREDENTIAL: &str =
     "the client reported success but the shared credential did not change";
+// The client's own text is not shown: it asks for input this ended login cannot take. Each
+// client adds its own restart step below this.
+const CODE_REFUSED: &str = "What you pasted was not accepted as the sign-in code, so this login has ended. With a new link, sign in and copy the whole code from the last page. A short verification code goes in the browser, on the page that asks for it.";
 
 #[derive(Debug, Clone, Copy)]
 pub struct HelperTimeouts {
@@ -747,14 +750,15 @@ impl LoginHelper {
         let mut rev_open = true;
         let deadline = tokio::time::Instant::now() + self.timeouts.after_code;
         let exited = loop {
-            // Measured: a rejected code is reported on the terminal and the client then
-            // keeps running without ever exiting, so the text has to end the wait.
+            // A code the client refuses itself leaves it running, so the text has to end the
+            // wait. A code the server refuses ends it through the exit.
             let since = lock(&self.output).since(mark).to_string();
-            if (self.login.output.rejected_code)(&since) {
+            if let Some(matched) = self.login.rejected(&since) {
+                tracing::info!(target: LOG_TARGET, helper = %self.name(), matched, "Sandbox login client refused the code");
                 self.kill_and_cleanup().await;
-                let text =
-                    (self.login.output.failure_message)(&since, &[code.as_str(), self.url()]);
-                return Err(LoginError::Failed { message: text });
+                return Err(LoginError::Failed {
+                    message: CODE_REFUSED.to_string(),
+                });
             }
             tokio::select! {
                 exited = exit.wait_for(Option::is_some) => break exited.ok().and_then(|e| *e),
@@ -1373,7 +1377,7 @@ mod tests {
         .await
         .unwrap();
         match bounded(helper.submit_code(code("wrong"))).await {
-            Err(LoginError::Failed { message }) => assert_eq!(message, "BAD CODE"),
+            Err(LoginError::Failed { message }) => assert_eq!(message, CODE_REFUSED),
             other => panic!("{other:?}"),
         }
     }
@@ -1525,8 +1529,7 @@ mod tests {
         let result = bounded(helper.submit_code(code("invalid-AAAA#BBBB"))).await;
         match result {
             Err(LoginError::Failed { message }) => {
-                assert!(message.contains("Invalid code"), "{message}");
-                assert!(!message.contains("invalid-AAAA"), "{message}");
+                assert_eq!(message, CODE_REFUSED);
             }
             other => panic!("{other:?}"),
         }

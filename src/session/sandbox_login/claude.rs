@@ -1,5 +1,5 @@
-//! Claude's sandbox login output: the `claude auth login` link, failure text and code
-//! rejection. Its credential and command are declared in `assets/agents/claude.toml`.
+//! Claude's sandbox login output: the `claude auth login` link and failure text. Its
+//! credential, command and refusal texts are declared in `assets/agents/claude.toml`.
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -12,23 +12,7 @@ pub(crate) const ONBOARDING_SEED: &str = r#"{"hasCompletedOnboarding":true}"#;
 pub(crate) static OUTPUT: LoginOutput = LoginOutput {
     login_url: extract_login_url,
     failure_message,
-    rejected_code: is_rejected_code,
 };
-
-/// Pastes Claude refuses itself and keeps running after: "invalid code" is 2.1.294, the others
-/// 2.1.357 (no `#`, a short code, a localhost link, any other link).
-const REJECTED_OUTPUT: [&str; 5] = [
-    "invalid code",
-    "look like the full code",
-    "looks like a verification code",
-    "only works in a browser",
-    "not the code",
-];
-
-fn is_rejected_code(output: &str) -> bool {
-    let output = output.to_ascii_lowercase();
-    REJECTED_OUTPUT.iter().any(|text| output.contains(text))
-}
 
 static OSC8_TARGET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]+)(?:\x07|\x1b\\)").unwrap());
@@ -225,8 +209,9 @@ mod tests {
     /// INVENTED: the network-failure text was not measured.
     const INVENTED_NO_URL: &str = "Error: getaddrinfo EAI_AGAIN claude.ai\n";
     const SAMPLE_NO_URL: &str = INVENTED_NO_URL;
-    /// Measured without a TTY: the error follows the prompt (which had no newline) and the client
-    /// EXITS with status 1 (no re-prompt, no echo of the code).
+    /// Measured without a TTY on 2.1.294 with a well-formed code the server refuses: the error
+    /// follows the prompt and the client EXITS with status 1 (no re-prompt, no echo of the code).
+    /// A code without `#` is refused by the client instead, which then keeps running.
     const MEASURED_WRONG_CODE_PLAIN: &str = "Login failed: Request failed with status code 400\n";
     /// Measured under a pty: same text, `\r\n`, cursor-show `ESC[?25h` follows. Tolerance case.
     const MEASURED_WRONG_CODE: &str =
@@ -272,40 +257,6 @@ mod tests {
             None
         );
         assert!(!failure_message(&out, &[]).contains("SAMPLEopaque"));
-    }
-
-    /// Measured: Claude refuses these pastes itself and keeps running. A refusal by the server
-    /// exits instead, so the exit status ends that one.
-    #[test]
-    fn sandbox_login_parse_knows_every_refusal_that_keeps_the_client_running() {
-        for (output, rejected) in [
-            // 2.1.294
-            ("Invalid code. Please make sure the full code was copied.", true),
-            // 2.1.357
-            (
-                "That doesn't look like the full code. Copy all of it, including the # in the middle.",
-                true,
-            ),
-            (
-                "That looks like a verification code. Enter it in your browser, on the page that asks for it.",
-                true,
-            ),
-            (
-                "That address only works in a browser on this machine. Open the sign-in address shown above instead",
-                true,
-            ),
-            (
-                "That's a web address, not the code. If it's a sign-in link, open it in your browser.",
-                true,
-            ),
-            ("Login failed: Request failed with status code 400", false),
-            (
-                "Couldn't log in: That code wasn't accepted. It may be incomplete, expired, already used",
-                false,
-            ),
-        ] {
-            assert_eq!(is_rejected_code(output), rejected, "{output}");
-        }
     }
 
     #[test]

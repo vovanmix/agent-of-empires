@@ -168,6 +168,11 @@ static BUNDLED_LOGINS: LazyLock<Vec<(&'static str, AgentLogin)>> = LazyLock::new
                     },
                     credential,
                     output,
+                    rejected_output: login
+                        .rejected_output
+                        .iter()
+                        .map(|text| text.to_lowercase())
+                        .collect(),
                 },
             ))
         })
@@ -193,6 +198,41 @@ pub fn bundled_login(tool: &str) -> Option<&'static AgentLogin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Measured: claude refuses these pastes itself and keeps running. A refusal by the server
+    /// exits instead, so the exit status ends that one.
+    #[test]
+    fn claude_declares_every_refusal_that_keeps_the_client_running() {
+        let login = bundled_login("claude").unwrap();
+        for (output, rejected) in [
+            // 2.1.294
+            ("Invalid code. Please make sure the full code was copied.", true),
+            // 2.1.357
+            (
+                "That doesn't look like the full code. Copy all of it, including the # in the middle.",
+                true,
+            ),
+            (
+                "That looks like a verification code. Enter it in your browser, on the page that asks for it.",
+                true,
+            ),
+            (
+                "That address only works in a browser on this machine. Open the sign-in address shown above instead",
+                true,
+            ),
+            (
+                "That's a web address, not the code. If it's a sign-in link, open it in your browser.",
+                true,
+            ),
+            ("Login failed: Request failed with status code 400", false),
+            (
+                "Couldn't log in: That code wasn't accepted. It may be incomplete, expired, already used",
+                false,
+            ),
+        ] {
+            assert_eq!(login.rejected(output).is_some(), rejected, "{output}");
+        }
+    }
 
     #[test]
     fn an_expiry_in_seconds_reads_as_milliseconds_and_only_as_an_integer() {

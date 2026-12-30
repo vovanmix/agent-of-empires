@@ -2893,6 +2893,33 @@ fn credential_declarations_are_pointers_under_one_subtree_from_api_76() {
             "{key}={value}: {errors:?}"
         );
     }
+    let rejected = format!("{credential_only}rejected_output = [\"bad code\"]\n");
+    assert_eq!(
+        parse(76, &rejected).agent_integrations[0]
+            .credential
+            .as_ref()
+            .unwrap()
+            .login
+            .as_ref()
+            .unwrap()
+            .rejected_output,
+        ["bad code"]
+    );
+    assert!(invalid(75, &rejected)
+        .iter()
+        .any(|e| e.contains("rewrite_home_paths require api_version >= 76")));
+    for bad in [
+        "[\"  \"]".to_string(),
+        r#"["bad\tcode"]"#.to_string(),
+        format!("[\"{}\"]", "x".repeat(129)),
+        format!("[{}]", ["\"no\""; 9].join(",")),
+    ] {
+        let errors = invalid(76, &format!("{valid}rejected_output = {bad}\n"));
+        assert!(
+            errors.iter().any(|e| e.contains("rejected_output must")),
+            "{bad}: {errors:?}"
+        );
+    }
     let rewrites_credential = valid.replace("plugins/a.json", "auth.json");
     assert!(invalid(76, &rewrites_credential)
         .iter()
