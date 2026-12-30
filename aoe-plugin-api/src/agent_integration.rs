@@ -62,7 +62,7 @@ pub struct AgentIntegrationContribution {
     /// only for a reserved-namespace takeover whose store equals the fallback's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<AgentStoreDeclaration>,
-    /// Requires API 75 and `store`: where the agent reads skills, which AoE
+    /// Requires API 76 and `store`: where the agent reads skills, which AoE
     /// lists and writes. Honoured under the same rule as `store`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<AgentSkillsDeclaration>,
@@ -978,9 +978,38 @@ pub struct AgentStartupTurnsDeclaration {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentYoloDeclaration {
-    Flag { flag: String },
+    Flag {
+        flag: String,
+    },
     Always,
-    Env { key: String, value: String },
+    Env {
+        key: String,
+        value: String,
+    },
+    /// Requires API 76: two generations of the agent's launch interface, picked
+    /// against the installed binary's `--help` (`legacy` when help lists
+    /// `legacy_help_flag`, `--fork` by default, and `current` for any other
+    /// nonempty answer). The arms must not nest.
+    EitherGeneration {
+        /// A flag the legacy generation's help lists and the current one does
+        /// not; when absent the host uses `--fork`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_help_flag: Option<String>,
+        legacy: Box<AgentYoloDeclaration>,
+        current: Box<AgentYoloDeclaration>,
+    },
+}
+
+impl AgentYoloDeclaration {
+    /// The help flag that distinguishes the legacy generation, when declared.
+    pub fn legacy_help_flag(&self) -> Option<&str> {
+        match self {
+            Self::EitherGeneration {
+                legacy_help_flag, ..
+            } => legacy_help_flag.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

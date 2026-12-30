@@ -238,7 +238,8 @@ impl Work {
     }
 
     /// Runs `change` on what the user sees, or returns `None` when the work was given up. Whoever
-    /// gives up meanwhile learns that a change had started, so keep slow reads out of `change`.
+    /// gives up meanwhile learns that a change had started, so only a read that decides what the
+    /// change restores belongs in `change`.
     fn change<T>(change: impl FnOnce() -> T) -> Option<T> {
         let Some(work) = WORK.with_borrow(Clone::clone) else {
             return Some(change());
@@ -1669,7 +1670,8 @@ fn install(
         let _ = remove_dir(target, &staging);
         return Err(changed());
     }
-    let swapped = Work::change(|| -> std::io::Result<()> {
+    // One change, so that giving up cannot refuse the restore once the copy is swapped in.
+    let swapped = Work::change(|| -> std::io::Result<bool> {
         if let Some(backup) = &backup {
             rename_in(target, dest, backup)?;
         }
@@ -1677,32 +1679,36 @@ fn install(
             if let Some(backup) = &backup {
                 restore(target, backup, dest);
             }
-        })
+        })?;
+        // The check above can have missed an edit made just before the swap. A check cut off by
+        // giving up reads as one, so the old directory comes back.
+        match &backup {
+            Some(backup) if !replace && !clean(backup) => {
+                if rename_in(target, dest, &staging).is_ok() {
+                    restore(target, backup, dest);
+                }
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
     });
     match swapped {
-        None => return Err(given_up()),
+        None => Err(given_up()),
         Some(Err(error)) => {
             let _ = remove_dir(target, &staging);
-            return Err(error.into());
+            Err(error.into())
         }
-        Some(Ok(())) => {}
-    }
-    let Some(backup) = backup else {
-        return Ok(());
-    };
-    // The check above can have missed an edit made just before the swap.
-    if replace || clean(&backup) {
-        let _ = discard(target, &backup);
-        return Ok(());
-    }
-    Work::change(|| {
-        if rename_in(target, dest, &staging).is_ok() {
-            restore(target, &backup, dest);
+        Some(Ok(false)) => {
+            let _ = remove_dir(target, &staging);
+            Err(changed())
         }
-    })
-    .ok_or_else(given_up)?;
-    let _ = remove_dir(target, &staging);
-    Err(changed())
+        Some(Ok(true)) => {
+            if let Some(backup) = &backup {
+                let _ = discard(target, backup);
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Put the user's directory back.
@@ -2602,6 +2608,43 @@ mod tests {
             let deployed = std::fs::read_to_string(target.join("s/SKILL.md")).unwrap();
             assert!(deployed.contains("first"), "{delete} {stall}");
         }
+    }
+
+    #[test]
+    fn a_sync_given_up_after_the_swap_still_restores_an_edited_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, target) = (tmp.path().join("app"), tmp.path().join("skills"));
+        let sync = |app: &Path, target: &Path| {
+            let options = SyncOptions::default();
+            sync_skills_into(target, app, &["claude-user".into()], &options)
+        };
+        create_skill(&app, "s", Some("first")).unwrap();
+        sync(&app, &target);
+        delete_skill(&app, "s").unwrap();
+        create_skill(&app, "s", Some("second")).unwrap();
+
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (ended, late) = std::sync::mpsc::channel();
+        let (own_app, own_target) = (app.clone(), target.clone());
+        let given_up = while_answering(&target, move || {
+            ON_DIGEST.set(Some(Box::new(move |dir| {
+                let name = dir.file_name().unwrap().to_string_lossy();
+                if name.starts_with(BACKUP_PREFIX) {
+                    // An edit the check before the swap did not see.
+                    std::fs::write(dir.join("SKILL.md"), "mine").unwrap();
+                    stall_for_test();
+                    let _ = blocked.recv();
+                }
+            })));
+            sync(&own_app, &own_target);
+            ended.send(()).unwrap();
+        });
+        let changing = given_up.unwrap_err().changing;
+        drop(release);
+        late.recv().unwrap();
+        let deployed = std::fs::read_to_string(target.join("s/SKILL.md")).unwrap();
+        assert_eq!(deployed, "mine");
+        assert!(changing);
     }
 
     #[test]
