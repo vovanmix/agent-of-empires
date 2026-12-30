@@ -211,9 +211,12 @@ fn joins_user_slice(output: &str, rootless_marker: &str) -> bool {
         && words.any(|word| word.trim_matches(['[', ']']) == rootless_marker)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct RuntimeBase {
     pub binary: &'static str,
+    /// Client variables that name another engine than this process's own; see
+    /// [`super::ContainerRuntime::for_create`].
+    pub routing: Vec<(String, String)>,
     pub name: &'static str,
     pub daemon_check_args: &'static [&'static str],
     pub pull_prefix: &'static [&'static str],
@@ -254,6 +257,7 @@ const ALL_RUN_FLAGS: &[RunFlag] = &[
 impl RuntimeBase {
     pub const DOCKER: Self = Self {
         binary: "docker",
+        routing: Vec::new(),
         name: "Docker",
         daemon_check_args: &["info"],
         pull_prefix: &["pull"],
@@ -285,6 +289,7 @@ impl RuntimeBase {
 
     pub const APPLE_CONTAINER: Self = Self {
         binary: "container",
+        routing: Vec::new(),
         name: "Apple Container",
         daemon_check_args: &["system", "status"],
         pull_prefix: &["image", "pull"],
@@ -310,6 +315,7 @@ impl RuntimeBase {
 
     pub const PODMAN: Self = Self {
         binary: "podman",
+        routing: Vec::new(),
         name: "Podman",
         daemon_check_args: &["info"],
         pull_prefix: &["pull"],
@@ -393,6 +399,7 @@ impl RuntimeBase {
 
     pub fn command(&self) -> Command {
         let mut command = Command::new(self.binary);
+        command.envs(self.routing.iter().map(|(key, value)| (key, value)));
         if self.is_podman() {
             command.env_remove("INVOCATION_ID");
         }
@@ -2353,7 +2360,7 @@ mod tests {
             .build();
             fake.runtime = RuntimeBase {
                 binary: fake.runtime.binary,
-                ..*base
+                ..(*base).clone()
             };
             let config = ContainerConfig {
                 run_policy: RunPolicy {

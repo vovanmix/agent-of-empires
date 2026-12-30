@@ -143,7 +143,7 @@ impl ImageBuilder for RuntimeBuilder<'_> {
     /// Joins this process's running build of `tag`, or starts one.
     fn build(&self, tag: &str, base_id: &str, layers: &[AgentSandboxLayer]) -> Result<()> {
         let runtime = ContainerRuntime {
-            base: self.runtime.base,
+            base: self.runtime.base.clone(),
             kind: self.runtime.kind,
         };
         let (built, base_id) = (tag.to_owned(), base_id.to_owned());
@@ -170,7 +170,7 @@ impl RuntimeBuilder<'_> {
         if self.runtime.kind != RuntimeKind::Docker {
             return None;
         }
-        let base = self.runtime.base;
+        let base = &self.runtime.base;
         let mut cmd = base.command();
         cmd.args(["context", "show"]);
         let output = base
@@ -186,7 +186,7 @@ impl RuntimeBuilder<'_> {
         if self.runtime.kind != RuntimeKind::Podman {
             return false;
         }
-        let base = self.runtime.base;
+        let base = &self.runtime.base;
         let mut cmd = base.command();
         cmd.args(["info", "--format", "{{.Host.ServiceIsRemote}}"]);
         base.probe_output_until_cancelled(&mut cmd, self.cancel)
@@ -225,7 +225,7 @@ impl RuntimeBuilder<'_> {
         if self.runtime.kind == RuntimeKind::Podman {
             return Ok(true);
         }
-        let base = self.runtime.base;
+        let base = &self.runtime.base;
         let mut cmd = base.command();
         cmd.arg("version");
         let output = base.probe_output_until_cancelled(&mut cmd, self.cancel)?;
@@ -246,7 +246,7 @@ impl RuntimeBuilder<'_> {
             return Ok(*answer);
         }
         let runtime = ContainerRuntime {
-            base: self.runtime.base,
+            base: self.runtime.base.clone(),
             kind: self.runtime.kind,
         };
         let key = image_pull::PullKey {
@@ -274,7 +274,7 @@ impl RuntimeBuilder<'_> {
         let (archive, writer) = std::io::pipe()?;
         // A file, so a chatty save can't block on it.
         let mut stderr = tempfile::tempfile()?;
-        let base = self.runtime.base;
+        let base = &self.runtime.base;
         let mut cmd = base.command();
         cmd.arg("save");
         // The default, but Docker's CLI refuses the flag. An OCI archive would lose the steps.
@@ -321,7 +321,7 @@ impl RuntimeBuilder<'_> {
             return Err(DockerError::LayerBuildFailed(error));
         }
         let pinned = pin_base(&self.runtime.base, base_id, self.cancel)?;
-        let base = self.runtime.base;
+        let base = &self.runtime.base;
         // This host's I/O trouble, such as a full disk, says nothing about the runtime.
         let host_failure = |error: std::io::Error| {
             tracing::warn!(target: "containers.image", runtime = %base.name, %tag, %error, "could not run the sandbox image build");
@@ -376,7 +376,7 @@ impl RuntimeBuilder<'_> {
             Err(_) => Some(String::new()),
         };
         if let Some(probe) = probe_failure {
-            return Err(build_abort(&base, &probe));
+            return Err(build_abort(base, &probe));
         }
         tracing::warn!(
             target: "containers.image",

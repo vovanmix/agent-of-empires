@@ -93,6 +93,8 @@ pub struct PullKey {
     pub operation: Operation,
     pub runtime: &'static str,
     pub image: String,
+    /// `RuntimeBase::routing`: the same image on another engine is another operation.
+    pub routing: Vec<(String, String)>,
 }
 
 /// In the key, so different operations on one image never share a result or a cancel.
@@ -509,6 +511,7 @@ mod tests {
             operation: Operation::Pull,
             runtime,
             image: image.to_string(),
+            routing: Vec::new(),
         }
     }
 

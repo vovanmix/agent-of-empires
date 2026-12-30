@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::container_interface::{
-    ContainerConfig, InspectedContainer, InspectedMount, VolumeMount,
+    docker_env_args, ContainerConfig, EnvEntry, InspectedContainer, InspectedMount, VolumeMount,
 };
 use super::error::{DockerError, Result};
 use super::image_pull;
@@ -76,6 +76,24 @@ impl Default for ContainerRuntime {
 }
 
 impl ContainerRuntime {
+    /// This runtime as a create with `environment` reaches it: inherited values can name
+    /// another engine, and image steps and their shared flights must then use that one.
+    pub(crate) fn for_create(mut self, environment: &[EnvEntry]) -> Self {
+        self.base.routing = docker_env_args(environment)
+            .inherit
+            .into_iter()
+            .filter(|(key, value)| {
+                super::execution::RUNTIME_ROUTING_KEYS.contains(&key.as_str())
+                    && std::env::var_os(key).is_none_or(|ambient| ambient != value.as_str())
+            })
+            .collect();
+        self
+    }
+
+    pub(crate) fn routing(&self) -> &[(String, String)] {
+        &self.base.routing
+    }
+
     /// "Docker", "Podman" or "Apple Container".
     pub fn display_name(&self) -> &'static str {
         self.base.name
@@ -171,7 +189,7 @@ impl ContainerRuntime {
         mut now: impl FnMut() -> Instant + Send + 'static,
     ) -> image_pull::Waiter {
         let runtime = ContainerRuntime {
-            base: self.base,
+            base: self.base.clone(),
             kind: self.kind,
         };
         let pulled = image.to_string();
@@ -226,6 +244,7 @@ impl ContainerRuntime {
             operation: image_pull::Operation::Pull,
             runtime: self.display_name(),
             image: image.to_string(),
+            routing: self.base.routing.clone(),
         }
     }
 
@@ -1119,7 +1138,7 @@ struct RuntimeImages<'a> {
 
 impl super::sandbox_image::ImageSource for RuntimeImages<'_> {
     fn exists_locally(&self, image: &str) -> bool {
-        let base = self.runtime.base;
+        let base = &self.runtime.base;
         let exists = base.image_exists_locally(image);
         if exists {
             tracing::info!(target: "containers.runtime", "Using local {} image '{}'", base.name, image);

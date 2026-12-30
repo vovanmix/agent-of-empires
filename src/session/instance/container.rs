@@ -23,7 +23,8 @@
 //! - A resolution is fresh for [`BEFORE_START_RESOLUTION_MAX_AGE`] and for the inputs its
 //!   hook ran on (the fingerprint: commands, project, profile, tool and the environment the
 //!   hook is given). Anything else is dropped and overwritten when found.
-//!   The come-up consumes it, and mints again if it goes stale during the image steps; an
+//!   The come-up consumes it, and mints again if it goes stale during the image steps (a
+//!   layered image needs it before them, to build on the engine the create reaches); an
 //!   already-running container attaches with it without consuming it, and forwards that
 //!   fresh resolution rather than an older row cache.
 //! - A come-up that has to mint again gates again, with the admission's agent and request
@@ -898,29 +899,69 @@ impl Instance {
         // Pulls only a missing image, aborting when the start is cancelled. A create
         // that asks for the latest image force-pulls earlier, before its hooks.
         checkpoint()?;
-        let runtime = containers::ContainerRuntime::from(global_config.sandbox.container_runtime);
-        let used_image = runtime.ensure_image(
-            &image,
-            launch_config.sandbox().picks_automatic_image(&image),
-            cancel,
-        )?;
         let layers = container_config::declared_sandbox_layers(
             &self.tool,
             Some(command.as_str()),
             &profile_config.session,
         );
-        let build = std::cell::Cell::new(None);
-        let layered = runtime.ensure_layered_image(&used_image, &layers, cancel, &|building| {
-            build.set(building.then(|| begin_sandbox_image_build(&self.id)));
-            if let Some(progress) = progress {
-                progress(HookProgress::BuildingImage(building));
+        // Layers are built on the engine the create reaches, which a `before_start` value
+        // can name, so a layered launch resolves it first.
+        if !layers.is_empty() {
+            self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+        }
+        let engine = |this: &Self| {
+            let runtime =
+                containers::ContainerRuntime::from(global_config.sandbox.container_runtime);
+            match this.sandbox_info.as_ref() {
+                Some(sandbox) if !layers.is_empty() => {
+                    runtime.for_create(&crate::session::environment::collect_environment(
+                        launch_config.sandbox(),
+                        sandbox,
+                    ))
+                }
+                _ => runtime,
             }
-        })?;
+        };
+        let build = std::cell::Cell::new(None);
+        let id = self.id.clone();
+        let prepare = |runtime: &containers::ContainerRuntime| -> Result<_> {
+            let used_image = runtime.ensure_image(
+                &image,
+                launch_config.sandbox().picks_automatic_image(&image),
+                cancel,
+            )?;
+            let layered =
+                runtime.ensure_layered_image(&used_image, &layers, cancel, &|building| {
+                    build.set(building.then(|| begin_sandbox_image_build(&id)));
+                    if let Some(progress) = progress {
+                        progress(HookProgress::BuildingImage(building));
+                    }
+                })?;
+            Ok((used_image, layered))
+        };
+        let runtime = engine(self);
+        let (mut used_image, mut layered) = prepare(&runtime)?;
         checkpoint()?;
         // The automatic image may have fallen back to its minor tag; record that one. The
         // layered tag is not recorded: a later create derives it from the base image again.
         if let Some(sandbox) = self.sandbox_info.as_mut() {
             sandbox.image = used_image.clone();
+        }
+
+        // Mint before building the container config so the docker-run env also
+        // carries the values (leak-safe via the inherit path in run_create).
+        // A resolution from earlier in this launch is kept unless it has gone stale.
+        self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+        // A hook that ran again after a long build can name another engine.
+        let current = engine(self);
+        if current.routing() != runtime.routing() {
+            (used_image, layered) = prepare(&current)?;
+            checkpoint()?;
+        }
+        // A `before_start` hook may have reloaded the row, which records the
+        // requested image again.
+        if let Some(sandbox) = self.sandbox_info.as_mut() {
+            sandbox.image = used_image;
         }
         let container = if layered.image == image {
             container
@@ -932,15 +973,6 @@ impl Instance {
             )
         };
 
-        // Mint before building the container config so the docker-run env also
-        // carries the values (leak-safe via the inherit path in run_create).
-        // A resolution from earlier in this launch is kept unless it has gone stale.
-        self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
-        // A `before_start` hook may have reloaded the row, which records the
-        // requested image again.
-        if let Some(sandbox) = self.sandbox_info.as_mut() {
-            sandbox.image = used_image;
-        }
         // Only now, so a failed image step or a refusal above keeps the old container's files.
         if let Some((id, force)) = replaced {
             checkpoint()?;
@@ -3356,6 +3388,53 @@ esac
             assert!(calls.contains("image inspect"), "{labels}: {calls}");
             let removed = calls.lines().any(|call| call.starts_with("rm "));
             assert!(!removed, "{labels}: {calls}");
+        }
+    }
+
+    /// A `before_start` value can send the create to another engine; the layers go there too.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn layers_are_built_on_the_engine_the_create_reaches() {
+        use std::os::unix::fs::PermissionsExt;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let script = r#"#!/bin/sh
+cd "${0%/*}"
+echo "$DOCKER_HOST $*" >> calls
+case "$*" in
+    "image inspect aoe-sandbox:"*) [ -e built ] || { echo "Error: No such image" >&2; exit 1; } ;;
+    "image inspect --format"*) echo sha256:0123456789abcdef ;;
+    "image inspect"*) echo '[{"Config":{}}]' ;;
+    "container inspect "*) echo "Error: No such container" >&2; exit 1 ;;
+    build*) : > built ;;
+    run*) exit 1 ;;
+esac
+"#;
+        let docker = temp.path().join("docker");
+        std::fs::write(&docker, script).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(temp.path());
+        crate::session::test_support::install_agent_plugin(
+            "acme.helper",
+            "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"0.1.0\"\napi_version = 76\n\
+             [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
+             [[agent_integrations.sandbox_layers]]\nrun = [[\"true\"]]\n",
+        );
+        counting_before_start_hook(temp.path(), "echo DOCKER_HOST=tcp://hook:2375");
+        let mut instance = sandboxed_instance("helper");
+        instance.project_path = temp.path().to_string_lossy().into_owned();
+        super::test_helpers::admit_sandbox_fixture(&instance);
+
+        let error = instance.get_container_for_instance().err().unwrap();
+        let calls = std::fs::read_to_string(temp.path().join("calls")).unwrap();
+        for step in [" tag ", " build -t ", " run -d "] {
+            let line = calls.lines().find(|line| line.contains(step));
+            assert!(
+                line.is_some_and(|line| line.starts_with("tcp://hook:2375 ")),
+                "{step}: {error:#}\n{calls}"
+            );
         }
     }
 
