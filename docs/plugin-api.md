@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `75`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `76`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -25,7 +25,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 75
+api_version = 76
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -36,7 +36,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `75`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `76`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -44,7 +44,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile`'s `tool_presentations`, `use_agent_wording`, `sign_in` and `startup_error_hints` require API 74, and `profile`'s `startup_banner`, `store`'s `transcript`, `acp.adapter.agent_cli`, `acp.transcript_shared_with_cli`, `acp.structured_fork`, `launch.fork`, `launch.startup_turns` and pane rules beyond one `contains` or `regex` string require API 75, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile`'s `tool_presentations`, `use_agent_wording`, `sign_in` and `startup_error_hints` require API 74, and `profile`'s `startup_banner`, `store`'s `transcript`, `acp.adapter.agent_cli`, `acp.transcript_shared_with_cli`, `acp.structured_fork`, `launch.fork` and `launch.startup_turns` require API 75, and pane rules beyond one `contains` or `regex` string require API 76, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -199,7 +199,7 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 
 ### Pane rules
 
-Below `api_version` 75 a rule is a `status` and exactly one of `contains` or `regex`, as one string. A build of `main` made before the newer syntax also reports API 75, so it skips a whole plugin that uses it: update that build, or keep the older plugin release. From 75:
+Below `api_version` 76 a rule is a `status` and exactly one of `contains` or `regex`, as one string. From 76:
 
 ```toml
 [agent_integrations.detection.input_box]
@@ -227,7 +227,7 @@ visible = true
 - `hook` is the hook status that must also stand, younger than `max_age_secs` (1 to 86400). A write whose age cannot be read counts as fresh. A `running` hook counts for at most 900 seconds, also when `max_age_secs` is absent or larger. In a takeover, a write that is not `running` still decides the status when no rule matches, whatever `max_age_secs` says. A rule with `hook` and no region or matcher reads the hook alone. A plugin-defined agent that is not a takeover reads a hook status before its pane rules, so a `hook` rule there never decides its polled status. The check before the host types into a pane (MCP `send`, the Daemon's initial prompt) reads the rules first for every plugin agent, and the initial prompt does so for every agent with ready markers: the status of the rule that matches, else a hook status that has not expired, else `idle`. `waiting` refuses both. `running` or `error` only holds the initial prompt: an explicit MCP `send` is typed, unless the Session's own status is already `error`, which answers `not_running`. A `keep_status` match gives no status there, so the hook decides; in a takeover, when no hook holds input, core's prompt box still counts for MCP readiness.
 - `visible = true` says the match is the agent's live chrome: when the rule also matches the visible rows alone, the status publishes without a second poll, and a `waiting` skips the check for a shell left by an exited agent. It needs a `region`, and is ignored on a rule that reads the title, which can outlive its agent.
 - `input_box` and `markers` only cut regions. A marker is the last line holding every `contains` and matching any `line_regex`, joining up to `wrap` lines. Each candidate is trimmed and runs of whitespace become one space before matching; `chrome` patterns match the trimmed line.
-- Limits: 32 rules, clauses nested 3 deep, 64 clauses, 128 patterns, 16 markers, `wrap` 1 to 8, and 256 characters per `contains` or 256 bytes per regex (the `input_box` prompt is measured as `^(?:prompt)`), which must compile within 1 MiB (10 MiB for a rule in the form valid below 75). Ids and marker names are 1 to 64 lowercase letters, digits or `_`. The ids `hook`, `ready_prompt`, `live_prompt_box`, `no_rule`, `owned_hook`, `configured_status_rule`, `configured_no_match`, `capture_failed` and `pane_unreadable` are reserved. Rule ids are unique and must not start with `declared_`, which the host uses for unnamed rules. Unknown keys are refused.
+- Limits: 32 rules, clauses nested 3 deep, 64 clauses, 128 patterns, 16 markers, `wrap` 1 to 8, and 256 characters per `contains` or 256 bytes per regex (the `input_box` prompt is measured as `^(?:prompt)`), which must compile within 1 MiB (10 MiB for a rule in the form valid below 76). Ids and marker names are 1 to 64 lowercase letters, digits or `_`. The ids `hook`, `ready_prompt`, `live_prompt_box`, `no_rule`, `owned_hook`, `configured_status_rule`, `configured_no_match`, `capture_failed` and `pane_unreadable` are reserved. Rule ids are unique and must not start with `declared_`, which the host uses for unnamed rules. Unknown keys are refused.
 
 `aoe agents detect --manifest aoe-plugin.toml --pane capture.txt` reads a saved pane as a takeover would. `--hook <file>` adds a hook status, `--osc-title <text>` a terminal title (without it no title was read; `""` is an empty one), and `--tool` picks one of several integrations.
 

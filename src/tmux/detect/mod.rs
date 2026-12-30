@@ -173,6 +173,10 @@ impl Detector {
         self.manifest.screen_can_read_idle()
     }
 
+    pub(super) fn reads_screen_only(&self, rule: &str) -> bool {
+        self.manifest.reads_screen_only(rule)
+    }
+
     pub(super) fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
         self.manifest.hook_age_bounds()
     }

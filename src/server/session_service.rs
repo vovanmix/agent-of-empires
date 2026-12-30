@@ -8365,7 +8365,7 @@ command = "launch-helper"
 id = "acme.marked-panes"
 name = "Marked panes"
 version = "1.0.0"
-api_version = 75
+api_version = 76
 capabilities = ["session.integration"]
 [[agent_integrations]]
 tool = "marked-helper"

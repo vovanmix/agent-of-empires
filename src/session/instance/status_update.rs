@@ -81,6 +81,13 @@ enum InputFrame {
     PlanScope(Option<usize>),
 }
 
+/// What the caller read once, so every check of one pane read agrees on it.
+#[derive(Clone, Copy)]
+struct PaneFacts {
+    dead: bool,
+    hook: Option<tmux::detect::HookObservation>,
+}
+
 /// Core's input checks for an owned Session over the visible rows of the frame `plan` read: a
 /// dialog it reads as waiting refuses input whatever the declared `status`, and its prompt box
 /// counts, as `observation` reads it, when the declared read is idle or kept the last status.
@@ -1157,7 +1164,7 @@ impl Instance {
         reuse: Option<(&str, usize)>,
         pane: Option<&str>,
     ) -> Option<(Option<Status>, &'static str)> {
-        self.detect_pane_frame(profile, session, reuse, pane, None)
+        self.detect_pane_frame(profile, session, reuse, pane, None, self.hook_observation())
     }
 
     /// [`Self::detect_pane_now`]; with `visible_only`, a check before typing into `pane`, which
@@ -1170,6 +1177,7 @@ impl Instance {
         reuse: Option<(&str, usize)>,
         pane: Option<&str>,
         visible_only: Option<bool>,
+        hook: Option<tmux::detect::HookObservation>,
     ) -> Option<(Option<Status>, &'static str)> {
         let dead = match pane {
             Some(pane) => tmux::utils::is_pane_dead_at(pane),
@@ -1195,7 +1203,8 @@ impl Instance {
                 .and_then(tmux::utils::pane_height_at);
             InputFrame::PlanScope(height)
         });
-        self.detect_pane_with_plan(&plan, session, reuse, pane, input, dead)
+        let facts = PaneFacts { dead, hook };
+        self.detect_pane_with_plan(&plan, session, reuse, pane, input, facts)
     }
 
     /// The status an agent integration that owns this Session reports, with its rule.
@@ -1218,9 +1227,8 @@ impl Instance {
         reuse: Option<(&str, usize)>,
         pane: Option<&str>,
         input: Option<InputFrame>,
-        dead: bool,
+        PaneFacts { dead, hook }: PaneFacts,
     ) -> Option<(Option<Status>, &'static str)> {
-        let hook = HookRead::load(&self.id).map(HookRead::observation);
         let for_input = input.is_some();
         if !for_input {
             if let Some(status) = plan.hook_before_pane(hook) {
@@ -1330,7 +1338,14 @@ impl Instance {
         capture: (&str, usize),
         pane: &str,
     ) -> Option<(Option<Status>, &'static str)> {
-        self.detect_pane_frame(profile, session, Some(capture), Some(pane), Some(false))
+        self.detect_pane_frame(
+            profile,
+            session,
+            Some(capture),
+            Some(pane),
+            Some(false),
+            self.hook_observation(),
+        )
     }
 
     /// [`Self::detect_pane_for_input`] over only `visible`, the pane's visible rows, before the
@@ -1343,13 +1358,15 @@ impl Instance {
         pane: &str,
     ) -> Option<(Option<Status>, &'static str)> {
         let profile = &self.source_profile;
-        let hook = HookRead::load(&self.id).map(HookRead::observation);
+        let hook = self.hook_observation();
+        #[cfg(any(test, debug_assertions))]
+        tmux::test_helpers::after_hook_observed(pane);
         let holding = hook
             .filter(|hook| hook.holds_input())
             .map(|hook| (Some(hook.status), Self::HOOK_RULE));
         let no_rule = tmux::detect::Detection::idle_by_default().rule;
         let frame = Some((visible, 0));
-        let read = self.detect_pane_frame(profile, session, frame, Some(pane), Some(true));
+        let read = self.detect_pane_frame(profile, session, frame, Some(pane), Some(true), hook);
         match read {
             // No detector reads this agent, so only a configured rule can decide before the hook.
             None => {
@@ -1370,10 +1387,9 @@ impl Instance {
             Some((Some(Status::Running), rule))
                 if hook.is_none_or(|hook| {
                     hook.status == Status::Idle && rule == "interrupt_hint_wrapped"
-                }) && rule != tmux::CONFIGURED_RULE
-                    && crate::agents::native_definition(&self.tool)
-                        .is_some_and(|agent| agent.hook_config.is_some())
-                    && !self.plugin_rules_read_pane() =>
+                }) && crate::agents::native_definition(&self.tool)
+                    .is_some_and(|agent| agent.hook_config.is_some())
+                    && self.is_core_screen_rule(rule) =>
             {
                 Some((None, rule))
             }
@@ -1381,14 +1397,14 @@ impl Instance {
         }
     }
 
-    /// Whether a plugin's declared pane rules, not core's, read this Session's pane.
-    fn plugin_rules_read_pane(&self) -> bool {
+    /// Whether `rule` is core's and matched on screen text alone.
+    fn is_core_screen_rule(&self, rule: &str) -> bool {
         let profile = &self.source_profile;
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
         let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
         tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)
-            .is_some_and(|plan| plan.reads_plugin_rules())
+            .is_some_and(|plan| plan.is_core_screen_rule(rule))
     }
 
     /// Whether the agent's own screen reads as idle by its manifest's rules, with no pane title
@@ -1470,13 +1486,14 @@ impl Instance {
         let dead = tmux::utils::is_pane_dead_at(pane);
         let status = self.owned_frame_status(dead).or_else(|| {
             let plan = plan.as_ref()?;
+            let hook = self.hook_observation();
             self.detect_pane_with_plan(
                 plan,
                 session,
                 Some((&capture, lines)),
                 Some(pane),
                 Some(InputFrame::PlanScope(height)),
-                dead,
+                PaneFacts { dead, hook },
             )
         });
         // Only the visible screen, as a marker check reads it: text in the scrollback is no box
@@ -1953,7 +1970,7 @@ mod tests {
 id = "acme.hooked-panes"
 name = "Hooked panes"
 version = "1.0.0"
-api_version = 75
+api_version = 76
 capabilities = ["session.integration"]
 [[agent_integrations]]
 tool = "hookedhelper"
@@ -2204,6 +2221,47 @@ contains = "task failed"
             let read = inst.detect_marked_pane_for_input(&session, &visible, &pane);
             assert_eq!(read, Some((Some(status), rule)));
         }
+    }
+
+    /// One hook snapshot decides both the read and its screen-only exemption, and a title is
+    /// not screen text.
+    #[test]
+    #[serial_test::serial]
+    fn a_marked_pane_read_keeps_one_hook_snapshot_and_a_title_spinner() {
+        tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        const PROFILE: &str = "marked-one-hook-snapshot-test";
+        let rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("never on screen".to_string()),
+            regex: None,
+        }];
+        let _rules = install_status_rules(PROFILE, "claude", rules);
+        let mut inst = Instance::new("aoe_test_8166_snapshot", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        inst.source_profile = PROFILE.into();
+        let session = inst.tmux_session().unwrap();
+        let _pane = spawn_pane(session.name(), "echo quiet; sleep 300");
+        assert!(wait_for_pane(session.name(), "quiet"));
+        let pane = tmux::first_pane_id(session.name()).unwrap();
+        let visible = session.try_capture_pane_in(&pane, 0).unwrap();
+        let read = |inst: &Instance| inst.detect_marked_pane_for_input(&session, &visible, &pane);
+
+        let id = inst.id.clone();
+        tmux::test_helpers::on_hook_observed(&pane, move || write_hook_status(&id, "running"));
+        let unmatched = Some((Some(Status::Idle), tmux::CONFIGURED_NO_MATCH));
+        assert_eq!(read(&inst), unmatched, "written after the snapshot");
+        let held = Some((Some(Status::Running), Instance::HOOK_RULE));
+        assert_eq!(read(&inst), held);
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+
+        inst.source_profile = "default".into();
+        let title = ["select-pane", "-t", &pane, "-T", "\u{2810} Working"];
+        let status = tmux::tmux_command().args(title).status().unwrap();
+        assert!(status.success());
+        let spinning = Some((Some(Status::Running), "osc_title_working"));
+        assert_eq!(read(&inst), spinning);
     }
 
     /// For the Session a takeover launched, a declared pane rule that matches decides; with no

@@ -56,6 +56,10 @@ function paneConditions(node: PluginAgentPaneMatcher & Pick<PluginAgentPaneRule,
   return lines;
 }
 
+function readsTitle(node: PluginAgentPaneMatcher): boolean {
+  return node.region === "osc_title" || [node.any, node.all, node.not].some((clauses) => clauses?.some(readsTitle));
+}
+
 function paneRuleDetails(rule: PluginAgentPaneRule): string[] {
   const status = rule.status ?? "keeps the last status";
   const { status: _, contains, regex, ...rest } = rule;
@@ -72,9 +76,11 @@ function paneRuleDetails(rule: PluginAgentPaneRule): string[] {
   // A rule with only a hook reads no screen.
   if (rule.region === undefined && !(rule.hook && conditions.length === 1)) conditions.unshift("region whole capture");
   let visible = "";
-  if (rule.visible && rule.status === "waiting") {
+  // A title can outlive its agent, so a rule that reads it is never shown at once.
+  const shown = rule.visible && !readsTitle(rule);
+  if (shown && rule.status === "waiting") {
     visible = ", shown at once and without checking whether the agent exited to a shell while on screen,";
-  } else if (rule.visible && rule.status !== undefined) {
+  } else if (shown && rule.status !== undefined) {
     visible = ", shown at once while on screen,";
   }
   return [`pane rule${id}: ${status}${visible} when:`, ...conditions.map((line) => `  ${line}`)];

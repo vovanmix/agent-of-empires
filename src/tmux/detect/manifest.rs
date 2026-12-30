@@ -375,6 +375,10 @@ impl Rule {
         })
     }
 
+    fn reads_title(&self) -> bool {
+        self.region.is_title() || self.matcher.reads(Region::is_title)
+    }
+
     fn reads_hook(&self) -> bool {
         self.is_hook || self.matcher.hook_status.is_some()
     }
@@ -654,9 +658,14 @@ impl Rule {
 impl Manifest {
     /// Whether any rule or clause reads the pane title.
     pub(super) fn reads_title(&self) -> bool {
+        self.rules.iter().any(Rule::reads_title)
+    }
+
+    /// Whether `id` names a rule that reads neither the hook nor the title.
+    pub(super) fn reads_screen_only(&self, id: &str) -> bool {
         self.rules
             .iter()
-            .any(|rule| rule.region.is_title() || rule.matcher.reads(Region::is_title))
+            .any(|rule| rule.id == id && !rule.reads_hook() && !rule.reads_title())
     }
 
     /// Whether a rule other than a hook or title rule can report idle from the screen.

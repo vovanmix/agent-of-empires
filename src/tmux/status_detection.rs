@@ -294,6 +294,14 @@ impl<'a> DetectionPlan<'a> {
         self.owned
     }
 
+    /// Whether `rule` is a core manifest rule that reads neither the hook nor the title.
+    pub fn is_core_screen_rule(&self, rule: &str) -> bool {
+        !self.reads_plugin_rules()
+            && self
+                .detector
+                .is_some_and(|detector| detector.reads_screen_only(rule))
+    }
+
     /// Whether the pane rules in force are a plugin's declaration, not core's manifest.
     pub fn reads_plugin_rules(&self) -> bool {
         self.owned || self.declared_fallback

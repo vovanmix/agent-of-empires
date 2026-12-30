@@ -47,7 +47,7 @@ fn agents_detect_reads_a_plugin_manifest_as_a_takeover_does() {
 id = "test.detect"
 name = "Detect"
 version = "1.0.0"
-api_version = 75
+api_version = 76
 capabilities = ["session.integration"]
 [[agent_integrations]]
 tool = "claude"

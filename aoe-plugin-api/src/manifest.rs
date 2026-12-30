@@ -553,6 +553,8 @@ const PAGE_FILES_API_VERSION: u32 = 63;
 const PAGE_WEB_IMAGES_API_VERSION: u32 = 64;
 /// The first schema with `search` on a page.
 const PAGE_SEARCH_API_VERSION: u32 = 75;
+/// The first schema with the full pane matcher language, `input_box` and `markers`.
+const PANE_MATCHER_API_VERSION: u32 = 76;
 
 const SCREENSHOT_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -2611,9 +2613,9 @@ const AGENT_PANE_RESERVED_IDS: [&str; 9] = [
     "pane_unreadable",
 ];
 
-/// Whether a detection table writes a key or a list that a host below API 75 cannot parse. The
+/// Whether a detection table writes a key or a list that a host below API 76 cannot parse. The
 /// parsed manifest cannot tell one set to its default from an absent one.
-fn writes_api_75_pane_keys(doc: &toml::Value) -> bool {
+fn writes_pane_matcher_keys(doc: &toml::Value) -> bool {
     let tables = |list: Option<&toml::Value>| {
         let list = list.and_then(toml::Value::as_array);
         list.cloned().unwrap_or_default()
@@ -2663,11 +2665,11 @@ fn validate_agent_pane_rules(
         format!("{at}.pane must hold at most {AGENT_PANE_RULES_MAX} rules"),
     );
     check(
-        api_version >= 75 || !cuts_regions,
-        format!("{at}.input_box and markers require api_version >= 75"),
+        api_version >= PANE_MATCHER_API_VERSION || !cuts_regions,
+        format!("{at}.input_box and markers require api_version >= {PANE_MATCHER_API_VERSION}"),
     );
 
-    // Rules in the pre-75 form keep the regex crate's own default.
+    // Rules in the pre-76 form keep the regex crate's own default.
     const REGEX_SIZE: usize = 1 << 20;
     const LEGACY_REGEX_SIZE: usize = 10 << 20;
 
@@ -2678,8 +2680,8 @@ fn validate_agent_pane_rules(
     for (j, rule) in pane.iter().enumerate() {
         let at = format!("{at}.pane[{j}]");
         check(
-            api_version >= 75 || rule.single_pattern().is_some(),
-            format!("{at} must set exactly one of contains or regex, as one string; anything else requires api_version >= 75"),
+            api_version >= PANE_MATCHER_API_VERSION || rule.single_pattern().is_some(),
+            format!("{at} must set exactly one of contains or regex, as one string; anything else requires api_version >= {PANE_MATCHER_API_VERSION}"),
         );
         check(
             rule.status.is_some() != rule.keep_status,
@@ -2928,11 +2930,12 @@ impl PluginManifest {
         }
         let manifest: Self = toml::from_str(input)?;
         manifest.validate()?;
-        if manifest.api_version < 75 && doc.as_ref().is_some_and(writes_api_75_pane_keys) {
-            return Err(ManifestError::Invalid(vec![
-                "agent_integrations.detection uses a key that requires api_version >= 75, even at its default value"
-                    .into(),
-            ]));
+        if manifest.api_version < PANE_MATCHER_API_VERSION
+            && doc.as_ref().is_some_and(writes_pane_matcher_keys)
+        {
+            return Err(ManifestError::Invalid(vec![format!(
+                "agent_integrations.detection uses a key that requires api_version >= {PANE_MATCHER_API_VERSION}, even at its default value"
+            )]));
         }
         Ok(manifest)
     }
@@ -4538,27 +4541,27 @@ mod tests {
         PluginManifest::from_toml_str(&manifest(39, "native_only", ""))
             .expect("a declaration without pane rules keeps the API 21 shape");
 
-        // The host's matcher language, on API 75. Each case is one rule's keys.
+        // The host's matcher language, on API 76. Each case is one rule's keys.
         let rule = |version, keys: &str| {
             let rules = format!("[[agent_integrations.detection.pane]]\n{keys}\n");
             PluginManifest::from_toml_str(&manifest(version, "native_or_pane", &rules))
                 .map_err(|error| error.to_string())
         };
         let hook_only = "status = \"running\"\nhook = { status = \"running\", max_age_secs = 30 }";
-        rule(75, hook_only).expect("a hook-only rule needs no matcher");
-        rule(75, "status = \"idle\"\nregex = '\\w{100}'")
-            .expect("the pre-75 form keeps the default size limit");
+        rule(76, hook_only).expect("a hook-only rule needs no matcher");
+        rule(76, "status = \"idle\"\nregex = '\\w{100}'")
+            .expect("the pre-76 form keeps the default size limit");
         let plain = "status = \"idle\"\ncontains = \"a\"";
-        rule(74, plain).expect("the pre-75 form is valid below API 75");
+        rule(75, plain).expect("the pre-76 form is valid below API 76");
         for keys in [
             hook_only.to_string(),
             format!("{plain}\nvisible = false"),
             format!("{plain}\nregex = []"),
             format!("{plain}\n[agent_integrations.detection.markers]"),
         ] {
-            let error = rule(74, &keys).unwrap_err();
+            let error = rule(75, &keys).unwrap_err();
             assert!(
-                error.contains("requires api_version >= 75"),
+                error.contains("requires api_version >= 76"),
                 "{keys}: {error}"
             );
         }
@@ -4583,7 +4586,7 @@ mod tests {
             ("status = \"idle\"\nid = \"x\"\nregex = '\\w{100}'", "regex must be a regex"),
             ("status = \"idle\"\nhook = { status = \"idle\", max_age_secs = 86401 }", "must be 1..=86400"),
         ] {
-            let error = rule(75, keys).unwrap_err();
+            let error = rule(76, keys).unwrap_err();
             assert!(error.contains(expected), "{keys}: {error}");
         }
     }

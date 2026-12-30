@@ -1054,10 +1054,10 @@ pub struct AgentDetectionDeclaration {
     /// Pane rules the host applies when no report describes the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane: Option<Vec<AgentPaneRuleDeclaration>>,
-    /// Requires API 75: the agent's input box, read only to cut the regions around it.
+    /// Requires API 76: the agent's input box, read only to cut the regions around it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_box: Option<AgentPaneInputBox>,
-    /// Requires API 75: landmark lines the `after(name)` and `above(name, n)` regions cut at.
+    /// Requires API 76: landmark lines the `after(name)` and `above(name, n)` regions cut at.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub markers: BTreeMap<String, AgentPaneMarker>,
 }
@@ -1200,7 +1200,7 @@ pub const AGENT_EXTENSION_PATH_MAX: usize = 256;
 /// One declared pane rule. Rules are read in declaration order and the first match wins; no
 /// match reads the hook, then `idle`. Every condition a rule sets must hold.
 ///
-/// Below API 75 only [`Self::single_pattern`]'s form is valid.
+/// Below API 76 only [`Self::single_pattern`]'s form is valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentPaneRuleDeclaration {
@@ -1265,7 +1265,7 @@ impl AgentPaneRuleDeclaration {
                 .any(|clauses| !clauses.is_empty())
     }
 
-    /// The key and pattern of a rule in the one form valid below API 75: a `status` and a
+    /// The key and pattern of a rule in the one form valid below API 76: a `status` and a
     /// single `contains` or `regex` string.
     pub fn single_pattern(&self) -> Option<(&'static str, &str)> {
         let form = Self {

@@ -456,6 +456,22 @@ pub fn input_wait_deadline(pane: &str) -> Option<std::time::Instant> {
         .map(|(_, deadline)| *deadline)
 }
 
+static HOOK_OBSERVED_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
+
+/// Runs `hook` once, after a marked-pane check of `pane` has read the hook file.
+pub fn on_hook_observed(pane: &str, hook: impl FnOnce() + Send + 'static) {
+    HOOK_OBSERVED_HOOKS
+        .lock()
+        .unwrap()
+        .push((pane.to_string(), Box::new(hook)));
+}
+
+pub(crate) fn after_hook_observed(pane: &str) {
+    for hook in take_hooks(&HOOK_OBSERVED_HOOKS, pane) {
+        hook();
+    }
+}
+
 static SCREEN_CAPTURED_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
 
 /// Runs `hook` once, after an automatic-input check has captured `pane` and before it reads
