@@ -190,14 +190,21 @@ pub async fn spawn_acp(
     }
 
     let origin = retry_origin(&instance);
-    let instance =
-        match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
-            Ok(instance) => instance,
-            Err(response) => return response,
-        };
-    let prepared = RetryStartingGuard::prepare(&state, &id, origin).await;
     let explicit = req.agent.clone().or_else(|| instance.agent_name.clone());
     let agent = pick_agent(&state, &instance, explicit.as_deref()).await;
+    let agent_allowed = super::super::agent_policy().await.allows(&agent);
+    let resumed = if agent_allowed {
+        crate::server::api::sessions::resume_structured_start(&state, instance, None).await
+    } else {
+        crate::server::api::sessions::resume_structured_stop(&state, instance)
+            .await
+            .map(|row| (row, None))
+    };
+    let (instance, initial_reservation) = match resumed {
+        Ok(resumed) => resumed,
+        Err(response) => return response,
+    };
+    let prepared = RetryStartingGuard::prepare(&state, &id, origin).await;
     let (native, exclusion) = match launch_store_for(&state, &instance, exclusion).await {
         Ok(store) => store,
         Err(response) => return response,
@@ -278,18 +285,30 @@ pub async fn spawn_acp(
             &SupervisorError::spawn_cancelled(id.clone()),
         );
     }
-    // Reserve the lifecycle generation while the preparation exclusion is
-    // still held, then release all request locks before spawn configuration
-    // and before_session hooks. Hooks may re-enter the API for this session.
-    let reservation = match state
-        .acp_supervisor
-        .reserve_spawn(
-            &id,
-            request.resume_kind(),
-            crate::process::worker_registry::ResumeAuthority::Explicit,
-        )
-        .await
-    {
+    // A bound resume already owns its first-start lease; do not admit it twice.
+    // Otherwise reserve while preparation exclusion is held. A denied agent uses
+    // ordinary admission, preserving the running rate-limit no-spawn path without
+    // approving setup. Hooks below may re-enter the API for this session.
+    let reserved = match initial_reservation {
+        Some(reservation) => Ok(reservation),
+        None if agent_allowed => {
+            state
+                .acp_supervisor
+                .reserve_start(&id, request.resume_kind())
+                .await
+        }
+        None => {
+            state
+                .acp_supervisor
+                .reserve_spawn(
+                    &id,
+                    request.resume_kind(),
+                    crate::process::worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+        }
+    };
+    let reservation = match reserved {
         Ok(reservation) => Some(reservation),
         Err(SupervisorError::AlreadyRunning(_)) if rate_limit_resume_resets_at.is_some() => None,
         Err(e) => return supervisor_error_response("spawn failed", &e),
@@ -301,7 +320,7 @@ pub async fn spawn_acp(
             &SupervisorError::spawn_cancelled(id.clone()),
         );
     }
-    if reservation.is_some() && !super::super::agent_policy().await.allows(&agent) {
+    if reservation.is_some() && !agent_allowed {
         return supervisor_error_response(
             "spawn failed",
             &SupervisorError::AgentNotAllowed(agent.clone()),
@@ -457,6 +476,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             return restart_purge_conflict();
         }
     };
+    let restart = Arc::new(restart);
     let mut abandon = AbandonCarried {
         state: state.clone(),
         id: id.clone(),
@@ -689,9 +709,15 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             .into_response();
     }
     let origin = retry_origin(&instance);
-    let instance =
-        match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
-            Ok(instance) => instance,
+    let (instance, initial_reservation) =
+        match crate::server::api::sessions::resume_structured_start(
+            &state,
+            instance,
+            Some(restart.clone()),
+        )
+        .await
+        {
+            Ok(resumed) => resumed,
             Err(response) => return response,
         };
     let prepared = RetryStartingGuard::prepare(&state, &id, origin).await;
@@ -790,19 +816,22 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
-    let mut reservation = match state
-        .acp_supervisor
-        .reserve_for_restart(
-            &id,
-            request.resume_kind(),
-            crate::process::worker_registry::ResumeAuthority::Explicit,
-            &restart,
-        )
-        .await
-    {
-        Ok(reservation) => reservation,
-        Err(SupervisorError::PurgeInProgress(_)) => return restart_purge_conflict(),
-        Err(e) => return supervisor_error_response("restart spawn failed", &e),
+    let mut reservation = match initial_reservation {
+        Some(reservation) => reservation,
+        None => match state
+            .acp_supervisor
+            .reserve_for_restart(
+                &id,
+                request.resume_kind(),
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+                &restart,
+            )
+            .await
+        {
+            Ok(reservation) => reservation,
+            Err(SupervisorError::PurgeInProgress(_)) => return restart_purge_conflict(),
+            Err(e) => return supervisor_error_response("restart spawn failed", &e),
+        },
     };
     let discard = |turn_id: Option<String>| async {
         if let Some(turn_id) = turn_id {

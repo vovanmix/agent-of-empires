@@ -33,6 +33,13 @@ use crate::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
 use crate::session::SandboxInfo;
 use tokio_util::sync::CancellationToken;
 
+/// Stop-resume authority and approval of first-start setup are separate decisions.
+#[derive(Clone, Copy)]
+enum ResumeIntent {
+    Resume(worker_registry::ResumeAuthority),
+    StartOrRestart,
+}
+
 impl<S: BroadcastSink> Supervisor<S> {
     /// Spawn a structured view worker for the given session.
     pub async fn spawn(
@@ -61,6 +68,36 @@ impl<S: BroadcastSink> Supervisor<S> {
         )
     }
 
+    /// A Start request, unlike an explicit prompt wake, may adopt changed first-start setup.
+    pub async fn reserve_start(
+        &self,
+        session_id: &str,
+        kind: ResumeKind,
+    ) -> Result<ResumeReservation, SupervisorError> {
+        Self::reserved(
+            session_id,
+            self.begin_start_observing(session_id, kind, None).await?,
+        )
+    }
+
+    /// Start admission with the exact stop observation made by the native row admission.
+    pub async fn begin_start_observing(
+        &self,
+        session_id: &str,
+        kind: ResumeKind,
+        observed_stop: Option<Option<worker_registry::StopIntent>>,
+    ) -> Result<ResumeReservationOutcome, SupervisorError> {
+        self.begin_resume_with_restart_claim(
+            session_id,
+            kind,
+            ResumeIntent::StartOrRestart,
+            None,
+            None,
+            observed_stop,
+        )
+        .await
+    }
+
     /// [`Self::reserve_spawn`] under the restart claim that excludes concurrent ordinary starts,
     /// so a restart is refused at capacity before it shows anything.
     pub async fn reserve_for_restart(
@@ -70,8 +107,32 @@ impl<S: BroadcastSink> Supervisor<S> {
         authority: crate::process::worker_registry::ResumeAuthority,
         restart: &RestartRequestGuard,
     ) -> Result<ResumeReservation, SupervisorError> {
+        self.reserve_for_restart_observing(session_id, kind, authority, restart, None)
+            .await
+    }
+
+    /// Restart admission against the stop observed before native retirement.
+    pub async fn reserve_for_restart_observing(
+        &self,
+        session_id: &str,
+        kind: ResumeKind,
+        authority: crate::process::worker_registry::ResumeAuthority,
+        restart: &RestartRequestGuard,
+        observed_stop: Option<Option<worker_registry::StopIntent>>,
+    ) -> Result<ResumeReservation, SupervisorError> {
+        let intent = match authority {
+            worker_registry::ResumeAuthority::Explicit => ResumeIntent::StartOrRestart,
+            worker_registry::ResumeAuthority::Automatic => ResumeIntent::Resume(authority),
+        };
         let outcome = self
-            .begin_resume_with_restart_claim(session_id, kind, authority, Some(restart), None, None)
+            .begin_resume_with_restart_claim(
+                session_id,
+                kind,
+                intent,
+                Some(restart),
+                None,
+                observed_stop,
+            )
             .await?;
         let reservation = Self::reserved(session_id, outcome)?;
         reservation
@@ -113,19 +174,30 @@ impl<S: BroadcastSink> Supervisor<S> {
         authority: crate::process::worker_registry::ResumeAuthority,
         observed_stop: Option<Option<worker_registry::StopIntent>>,
     ) -> Result<ResumeReservationOutcome, SupervisorError> {
-        self.begin_resume_with_restart_claim(session_id, kind, authority, None, None, observed_stop)
-            .await
+        self.begin_resume_with_restart_claim(
+            session_id,
+            kind,
+            ResumeIntent::Resume(authority),
+            None,
+            None,
+            observed_stop,
+        )
+        .await
     }
 
     async fn begin_resume_with_restart_claim(
         &self,
         session_id: &str,
         kind: ResumeKind,
-        authority: crate::process::worker_registry::ResumeAuthority,
+        intent: ResumeIntent,
         restart: Option<&RestartRequestGuard>,
         cancellation: Option<CancellationToken>,
         observed_stop: Option<Option<worker_registry::StopIntent>>,
     ) -> Result<ResumeReservationOutcome, SupervisorError> {
+        let authority = match intent {
+            ResumeIntent::Resume(authority) => authority,
+            ResumeIntent::StartOrRestart => worker_registry::ResumeAuthority::Explicit,
+        };
         let caller_observed = observed_stop.is_some();
         let observed_stop = match observed_stop {
             Some(observed) => observed,
@@ -217,7 +289,6 @@ impl<S: BroadcastSink> Supervisor<S> {
             table.abandon(&lease);
             return Err(stop_refusal(error, caller_observed, authority));
         }
-        drop(request_state);
         if kind != ResumeKind::Attach {
             let registry_count = worker_registry::list()
                 .map(|recs| {
@@ -236,6 +307,14 @@ impl<S: BroadcastSink> Supervisor<S> {
                     current: combined - 1,
                     limit: self.max_concurrent_workers,
                 });
+            }
+        }
+        // Resume authority consumes a stop, not first-start consent. Only an admitted
+        // Start/Restart may replace setup; keep the stop fence locked through that decision.
+        if matches!(intent, ResumeIntent::StartOrRestart) {
+            if let Err(error) = crate::session::initial_launch::explicit_start(session_id) {
+                table.abandon(&lease);
+                return Err(map_launch_admission_error(error, session_id));
             }
         }
         if let Some(record) = &attach_record {
@@ -258,6 +337,23 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Spawn body, run under the reservation from `begin_resume`.
     pub async fn spawn_inner(
+        &self,
+        req: SpawnRequest,
+        reservation: ResumeReservation,
+    ) -> Result<(), SupervisorError> {
+        let id = req.session_id.clone();
+        let generation = req.expected_lifecycle_generation;
+        let result = self.spawn_inner_prepared(req, reservation).await;
+        if result.is_err() {
+            // Preparation errors must not disguise a reload/removal as an adapter
+            // failure which ordinary restart policy could readmit.
+            crate::session::initial_launch::check(&id, generation, None)
+                .map_err(|error| map_launch_admission_error(error, &id))?;
+        }
+        result
+    }
+
+    async fn spawn_inner_prepared(
         &self,
         mut req: SpawnRequest,
         reservation: ResumeReservation,
@@ -319,6 +415,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                     return Err(self.cancelled_spawn(&lease).await);
                 }
             };
+        // Setup must check the durable lifecycle generation, not the runner epoch.
+        config.launch_lease = Some(lease.clone());
         let publish = |event: &Event| {
             self.publish_next(session_id, event);
         };
@@ -541,8 +639,19 @@ impl<S: BroadcastSink> Supervisor<S> {
                 })
                 .unwrap_or_else(|| RunnerIdentity::unattested(pid, lease.epoch()))
         });
+        // The birth gate attested the accepted inputs and the runner is now proven.
+        // A later reload must not turn this already-started worker into a new launch.
+        if let Some(admission) = req.launch_admission.as_ref() {
+            if let Err(error) =
+                crate::session::initial_launch::complete(session_id, admission.generation)
+            {
+                warn!(target: "acp.supervisor", session = %session_id, %error,
+                    "accepted runner retained its first-start approval; a future launch still requires it");
+            }
+        }
         // A peer that archived or trashed the row during the handshake wins: retire the runner.
-        match admit_durable_launch(req.launch_admission.as_ref(), &req.session_id).await {
+        // This runner already passed physical admission; pending cleanup must not re-admit it.
+        match admit_durable_attach(req.launch_admission.as_ref(), &req.session_id).await {
             Ok(()) => {}
             Err(refused) => {
                 super::teardown::retire_client(&self.lifecycle, &lease, &client, identity).await;
@@ -671,13 +780,34 @@ impl<S: BroadcastSink> Supervisor<S> {
         ),
         SupervisorError,
     > {
+        // Capture the identity with the registry. Never prepare from a new registry
+        // merely because the lifecycle generation advanced while this create waited.
+        let pending = crate::session::initial_launch::pending(&req.session_id)
+            .map_err(|error| map_launch_admission_error(error, &req.session_id))?;
+        let (identity, plugins) = crate::plugin::registry_snapshot();
+        let initial_plugins = pending.as_ref().map(|_| plugins.clone());
+        let bound = pending.is_some();
+        if let Some(pending) = pending {
+            crate::session::initial_launch::check(
+                &req.session_id,
+                req.expected_lifecycle_generation,
+                None,
+            )
+            .map_err(|error| map_launch_admission_error(error, &req.session_id))?;
+            if pending.acceptance.registry != identity {
+                return Err(map_launch_admission_error(
+                    crate::session::initial_launch::Refused::ChangedSetup.into(),
+                    &req.session_id,
+                ));
+            }
+        }
         let sandboxed = req.sandbox_info.as_ref().is_some_and(|info| info.enabled);
         tokio::task::spawn_blocking(move || crate::session::config::enforce_sandbox(sandboxed))
             .await
             .map_err(|e| {
                 SupervisorError::InvalidAgentCommand(format!("sandbox check task failed: {e}"))
             })?
-            .map_err(|error| admission_error(error, &req.session_id))?;
+            .map_err(|error| map_launch_admission_error(error, &req.session_id))?;
         let (
             resolved_cfg,
             LaunchDefinition {
@@ -695,6 +825,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             req.config_path.clone(),
             req.agent_command_override.as_ref(),
             req.proxy.clone(),
+            Some(plugins),
         )
         .await?;
         if let Some((wrapper, base)) = &wrapper_substitution {
@@ -751,7 +882,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             SupervisorError::Acp(AcpError::Spawn(format!("worker socket path: {e:#}")))
         })?;
         let (resolved_mcp, unanswered) =
-            crate::acp::mcp_rewrite::noting_unanswered(resolve_mcp_servers(
+            crate::acp::mcp_rewrite::noting_unanswered(resolve_mcp_servers_from(
                 McpAgent {
                     key: discovery_key(req.sandbox_info.is_some(), &req.agent, native),
                     adapter: native,
@@ -775,8 +906,23 @@ impl<S: BroadcastSink> Supervisor<S> {
                     runtime: Default::default(),
                 },
                 "MCP resolution task failed",
+                initial_plugins,
             ))
             .await;
+        if bound {
+            crate::session::initial_launch::check(
+                &req.session_id,
+                req.expected_lifecycle_generation,
+                None,
+            )
+            .map_err(|error| map_launch_admission_error(error, &req.session_id))?;
+            if unanswered {
+                return Err(map_launch_admission_error(
+                    crate::session::initial_launch::Refused::ChangedSetup.into(),
+                    &req.session_id,
+                ));
+            }
+        }
         commit_mcp_stamp(&req.session_id, resolved_mcp.stamp.as_ref(), unanswered)
             .map_err(SupervisorError::Acp)?;
         let mcp_notices = resolved_mcp.notices();
@@ -869,6 +1015,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
         Ok((
             SpawnConfig {
+                initial_acceptance: None,
                 launch_lease: None,
                 agent_key: req.agent.clone(),
                 tool: req.tool.clone(),
@@ -1350,6 +1497,22 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.reap_failed_launch(&lease).await;
             return Err(refused);
         }
+        // Reattachment starts no process. Only the matching durable admission may
+        // be completed; an unrelated lifecycle generation keeps its gate.
+        if let Some(admission) = admission.as_ref() {
+            let cleanup =
+                crate::session::initial_launch::pending(&session_id).and_then(|pending| {
+                    if pending.is_some_and(|pending| pending.generation == admission.generation) {
+                        crate::session::initial_launch::complete(&session_id, admission.generation)
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(error) = cleanup {
+                warn!(target: "acp.supervisor", session = %session_id, %error,
+                    "attached runner retained its first-start approval; a future launch still requires it");
+            }
+        }
         let container = enabled_container(sandbox.as_ref().map(|(info, _)| info));
         self.install_worker(
             &session_id,
@@ -1464,6 +1627,7 @@ pub(super) async fn fall_back_after_failure(
     cancellation: &CancellationToken,
     publish: impl FnMut(&Event),
 ) -> Result<Option<String>, SupervisorError> {
+    crate::acp::acp_client::check_initial_launch(config)?;
     let Some(lease) = config.launch_lease.clone() else {
         return Ok(None);
     };
@@ -1511,6 +1675,7 @@ async fn launch_definition(
     config_path: PathBuf,
     command_override: Option<&super::AgentCommandOverride>,
     proxy: Option<crate::acp::acp_client::ProxySpec>,
+    plugins: Option<Arc<crate::plugin::PluginRegistry>>,
 ) -> Result<(crate::session::Config, LaunchDefinition), SupervisorError> {
     let profile = source_profile.unwrap_or_default();
     let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
@@ -1521,7 +1686,8 @@ async fn launch_definition(
     })
     .await
     .map_err(|e| SupervisorError::InvalidAgentCommand(format!("config load task failed: {e}")))?;
-    let registry = crate::acp::AgentRegistry::with_defaults();
+    let plugins = plugins.unwrap_or_else(crate::plugin::registry);
+    let registry = crate::acp::AgentRegistry::with_snapshot(&plugins);
     let SpawnSpec {
         mut spec,
         from_registry: spec_from_registry,
@@ -1564,6 +1730,20 @@ pub(super) async fn redefine(
     source_profile: Option<String>,
     proxy: Option<crate::acp::acp_client::ProxySpec>,
 ) -> Result<crate::acp::agent_profiles::SessionProfile, SupervisorError> {
+    crate::acp::acp_client::check_initial_launch(config)?;
+    let (identity, plugins) = crate::plugin::registry_snapshot();
+    if let Some(lease) = config.launch_lease.as_ref() {
+        if let Some(pending) = crate::session::initial_launch::pending(lease.session_id())
+            .map_err(|error| map_launch_admission_error(error, lease.session_id()))?
+        {
+            if pending.acceptance.registry != identity {
+                return Err(map_launch_admission_error(
+                    crate::session::initial_launch::Refused::ChangedSetup.into(),
+                    lease.session_id(),
+                ));
+            }
+        }
+    }
     let (resolved_cfg, current) = launch_definition(
         &config.agent_key,
         &config.tool,
@@ -1571,6 +1751,7 @@ pub(super) async fn redefine(
         config.config_path.clone(),
         config.command_override.as_ref(),
         proxy,
+        Some(plugins),
     )
     .await?;
     let admitted = config.admitted.as_deref();
@@ -1872,7 +2053,8 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::startup_error(payload.message.clone()));
         }
-        AcpError::AgentCliMissing { .. }
+        AcpError::InitialLaunchRefused(_)
+        | AcpError::AgentCliMissing { .. }
         | AcpError::AdapterUnavailable { .. }
         | AcpError::AdapterSetup { .. } => publish(Event::AgentStartupError {
             message: err.to_string(),
@@ -1987,8 +2169,10 @@ fn stop_refusal(
 }
 
 #[track_caller]
-fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
-    if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
+fn map_launch_admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
+    if error.is::<crate::session::initial_launch::Refused>() {
+        SupervisorError::Acp(AcpError::InitialLaunchRefused(error))
+    } else if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         SupervisorError::Blocked(*blocked)
     } else if let Some(required) = error.downcast_ref() {
         SupervisorError::SandboxRequired(*required)
@@ -2045,6 +2229,17 @@ async fn with_durable_row<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
     let Some(mut admission) = admission else {
+        // Untracked test/legacy starts cannot borrow a tracked create's approval.
+        if starts_process
+            && crate::session::initial_launch::pending(&session_id)
+                .map_err(|error| map_launch_admission_error(error, &session_id))?
+                .is_some()
+        {
+            return Err(map_launch_admission_error(
+                crate::session::initial_launch::Refused::ChangedSetup.into(),
+                &session_id,
+            ));
+        }
         return operation().map_err(SupervisorError::Acp);
     };
     let namespace = match admission.namespace.take() {
@@ -2057,20 +2252,24 @@ async fn with_durable_row<T: Send + 'static>(
             .store
             .storage()
             .acquire_instance_lifecycle_lock(&session_id)
-            .map_err(|error| admission_error(error, &session_id))?;
+            .map_err(|error| map_launch_admission_error(error, &session_id))?;
         let stored = admission
             .store
             .load()
-            .map_err(|error| admission_error(error, &session_id))?
+            .map_err(|error| map_launch_admission_error(error, &session_id))?
             .into_iter()
             .find(|row| row.id == session_id);
         match stored {
             None => Err(SupervisorError::SessionGone(session_id)),
             Some(row) => {
+                if starts_process {
+                    crate::session::initial_launch::check(&session_id, admission.generation, None)
+                        .map_err(|error| map_launch_admission_error(error, &session_id))?;
+                }
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
                 if starts_process {
                     crate::session::config::enforce_sandbox(row.is_sandboxed())
-                        .map_err(|error| admission_error(error, &session_id))?;
+                        .map_err(|error| map_launch_admission_error(error, &session_id))?;
                 }
                 if row.lifecycle_generation != admission.generation
                     || row.status == crate::session::Status::Stopped
@@ -2091,7 +2290,19 @@ async fn with_durable_row<T: Send + 'static>(
                         "structured session launch is not finalized".into(),
                     )));
                 }
-                operation().map_err(SupervisorError::Acp)
+                if starts_process {
+                    crate::session::initial_launch::with_birth(
+                        &session_id,
+                        admission.generation,
+                        || operation().map_err(anyhow::Error::new),
+                    )
+                    .map_err(|error| match error.downcast::<AcpError>() {
+                        Ok(error) => SupervisorError::Acp(error),
+                        Err(error) => map_launch_admission_error(error, &session_id),
+                    })
+                } else {
+                    operation().map_err(SupervisorError::Acp)
+                }
             }
         }
     })
@@ -2489,6 +2700,27 @@ pub(super) async fn resolve_mcp_servers(
     scope: McpSandboxScope<'_>,
     failure: &'static str,
 ) -> ResolvedMcp {
+    resolve_mcp_servers_from(
+        agent, session_id, profile, paths, host, scope, failure, None,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate frozen input of one launch"
+)]
+async fn resolve_mcp_servers_from(
+    agent: McpAgent<'_>,
+    session_id: &str,
+    profile: Option<String>,
+    paths: McpPaths,
+    host: McpHostEnv,
+    scope: McpSandboxScope<'_>,
+    failure: &'static str,
+    plugins: Option<Arc<crate::plugin::PluginRegistry>>,
+) -> ResolvedMcp {
+    let rewriter = plugins.map(crate::acp::mcp_rewrite::rewriter_from_snapshot);
     let McpAgent {
         key: agent_key,
         adapter,
@@ -2525,7 +2757,14 @@ pub(super) async fn resolve_mcp_servers(
         skipped: Default::default(),
     };
     let workspace_info = scope.workspace_info.cloned();
-    let hook_applies = crate::acp::mcp_rewrite::rewriter_applies(true);
+    let hook_applies = rewriter.as_ref().map_or_else(
+        || crate::acp::mcp_rewrite::rewriter_applies(true),
+        |rewriter| {
+            rewriter
+                .as_ref()
+                .is_some_and(|rewriter| rewriter.applies(true))
+        },
+    );
     let scope_runtime = scope.runtime;
     // `None` for an agent that takes no credential by reference: it gets no minted entry.
     let env_refs = crate::acp::agent_profiles::resolve(adapter).mcp_env_refs;
@@ -2652,8 +2891,12 @@ pub(super) async fn resolve_mcp_servers(
         env_refs,
         toggles: toggles.clone(),
     };
-    (ctx.plugin_served, ctx.unreachable_notified) =
-        crate::plugin::mcp_serve::session_plugin_entries(&ctx).await;
+    (ctx.plugin_served, ctx.unreachable_notified) = match rewriter.as_ref() {
+        Some(rewriter) => {
+            crate::plugin::mcp_serve::session_plugin_entries_from(&ctx, rewriter.as_deref()).await
+        }
+        None => crate::plugin::mcp_serve::session_plugin_entries(&ctx).await,
+    };
     // An agent that cannot expand credential references gets no plugin-served entries. They are
     // not injected at all, so none replaces a server the user configured under its key.
     // The daemon's own server goes to the same agents, unless a server already holds its key.
@@ -2710,7 +2953,10 @@ pub(super) async fn resolve_mcp_servers(
             Some((def.name.clone(), (def.clone(), provenance)))
         })
         .collect();
-    let rewritten = crate::acp::mcp_rewrite::rewrite_servers(&ctx, defs).await;
+    let rewritten = match rewriter {
+        Some(rewriter) => crate::acp::mcp_rewrite::rewrite_servers_with(rewriter, &ctx, defs).await,
+        None => crate::acp::mcp_rewrite::rewrite_servers(&ctx, defs).await,
+    };
     let mut served_by = rewritten.served_by;
     let defs = rewritten.servers;
     let mut minted: Vec<crate::acp::mcp_rewrite::McpCredentialVar> = ctx
@@ -3321,7 +3567,9 @@ time.sleep(60)
                 .begin_resume_with_restart_claim(
                     id,
                     ResumeKind::SpawnFirst,
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
+                    ResumeIntent::Resume(
+                        crate::process::worker_registry::ResumeAuthority::Explicit,
+                    ),
                     Some(&restart),
                     None,
                     None,
@@ -4158,6 +4406,39 @@ time.sleep(60)
             .await,
             Err(SupervisorError::AlreadyRunning(_))
         ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_explicit_capacity_refusal_preserves_the_initial_launch_binding() {
+        let (_home, _temp) = isolate_home();
+        let sup = Supervisor::with_capacity(VecSink::new(), 1);
+        sup.test_insert_worker("capacity-owner").await;
+        let accepted = crate::session::initial_launch::Acceptance::capture("capacity-daemon");
+        crate::session::initial_launch::record("initial-at-capacity", 7, &accepted).unwrap();
+        let pending = crate::session::initial_launch::pending("initial-at-capacity").unwrap();
+        let result = sup
+            .begin_resume(
+                "initial-at-capacity",
+                ResumeKind::SpawnFirst,
+                worker_registry::ResumeAuthority::Explicit,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(SupervisorError::CapacityFull {
+                current: 1,
+                limit: 1
+            })
+        ));
+        assert_eq!(
+            crate::session::initial_launch::pending("initial-at-capacity").unwrap(),
+            pending
+        );
+        assert_eq!(
+            sup.worker_state("initial-at-capacity").await,
+            AcpWorkerState::Absent
+        );
     }
 
     #[tokio::test]
@@ -7062,6 +7343,42 @@ time.sleep(60)
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn first_start_refusal_is_not_a_proxy_fallback_but_ordinary_failure_still_is() {
+        let refusal = AcpError::InitialLaunchRefused(
+            crate::session::initial_launch::Refused::ChangedSetup.into(),
+        );
+        let (result, configs, events) = spawn_with_proxy(
+            "s-initial-refused-proxy",
+            ProxyFailurePolicy::NeutralBoot,
+            vec![Err(refusal)],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SupervisorError::Acp(AcpError::InitialLaunchRefused(_)))
+        ));
+        assert_eq!(
+            configs.len(),
+            1,
+            "an admission refusal never earns a raw retry"
+        );
+        assert!(degraded_notices(&events).is_empty());
+
+        let (result, configs, events) = spawn_with_proxy(
+            "s-ordinary-proxy-fallback",
+            ProxyFailurePolicy::NeutralBoot,
+            vec![Err(bad_hello()), Ok(())],
+        )
+        .await;
+        result.expect("an ordinary proxy failure still permits neutral boot");
+        assert_eq!(configs.len(), 2);
+        assert!(configs[0].proxy.is_some());
+        assert!(configs[1].proxy.is_none());
+        assert_eq!(degraded_notices(&events), ["Fake features unavailable"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_launch_that_cannot_read_its_session_toggles_posts_a_notice() {
         let (result, _, events) =
             spawn_with_proxy("s-unread", ProxyFailurePolicy::Refuse, vec![Ok(())]).await;
@@ -7362,6 +7679,73 @@ time.sleep(60)
 
     /// A plugin update during the adapter's cold install moves the launch to it before
     /// anything starts; another update during that setup refuses the launch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_initial_launch_reload_during_setup_does_not_readmit() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_home, temp) = isolate_home();
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let version = |pin: &str| {
+            format!(
+            "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\nupstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+        )
+        };
+        crate::session::test_support::install_zeta_acp_plugin(&version("1.0.0"));
+        let mut row = crate::session::Instance::new("initial-setup", temp.path().to_str().unwrap());
+        row.id = "initial-setup".into();
+        row.view = crate::session::View::Structured;
+        let storage = Arc::new(crate::session::Storage::new_unwatched("").unwrap());
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let accepted = crate::session::initial_launch::Acceptance::capture("setup-daemon");
+        crate::session::initial_launch::record(&row.id, row.lifecycle_generation, &accepted)
+            .unwrap();
+        let pending = crate::session::initial_launch::pending(&row.id).unwrap();
+        let sup = Supervisor::new(VecSink::new()).without_adapter_installs();
+        let mut request = spawn_request(&row.id);
+        (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+        let (mut config, ..) = sup.spawn_config(&request, 1).await.unwrap();
+        let mut lifecycle = LifecycleTable::new(1);
+        let lease = lifecycle.admit(&row.id, ResumeKind::SpawnFirst).unwrap();
+        lease.set_admission(Some(super::super::LaunchAdmission {
+            store: storage,
+            generation: row.lifecycle_generation,
+            namespace: None,
+        }));
+        config.launch_lease = Some(lease);
+        let installs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = installs.clone();
+        let installer: super::super::AdapterInstaller = Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::session::test_support::install_zeta_acp_plugin(&version("2.0.0"));
+            Box::pin(async { Ok(()) })
+        });
+        let (launcher, launches) = counting_failing_launcher();
+        let result = set_up_and_launch(
+            &launcher,
+            Some(&installer),
+            &mut config,
+            &row.id,
+            &CancellationToken::new(),
+            |_| {},
+            &mut Readmission::new(None, None),
+        )
+        .await;
+        assert!(
+            matches!(&result, Ok(Err(AcpError::InitialLaunchRefused(cause))) if cause.is::<crate::session::initial_launch::Refused>())
+        );
+        assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            crate::session::initial_launch::pending(&row.id).unwrap(),
+            pending
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn a_definition_change_during_setup_starts_the_current_definition() {

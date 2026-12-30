@@ -2097,9 +2097,22 @@ pub(crate) async fn resume_structured_stop(
     state: &Arc<AppState>,
     expected: Instance,
 ) -> Result<Instance, axum::response::Response> {
-    begin_structured_resume(state, expected, None)
+    begin_structured_resume(state, expected, None, false, None)
         .await
-        .map(|(row, _)| row)
+        .map(|(row, _, _)| row)
+}
+
+/// An ACP Start/Restart keeps its admitted first-start lease through preparation
+/// and process launch. Ordinary prompt wakes use `resume_structured_stop` instead.
+pub(crate) async fn resume_structured_start(
+    state: &Arc<AppState>,
+    expected: Instance,
+    restart: Option<Arc<crate::acp::supervisor::RestartRequestGuard>>,
+) -> Result<(Instance, Option<crate::acp::supervisor::ResumeReservation>), axum::response::Response>
+{
+    begin_structured_resume(state, expected, None, true, restart)
+        .await
+        .map(|(row, _, reservation)| (row, reservation))
 }
 
 /// With `restart`, the stop is left for the restart reservation to consume.
@@ -2107,11 +2120,31 @@ async fn begin_structured_resume(
     state: &Arc<AppState>,
     expected: Instance,
     restart: Option<Arc<crate::daemon::RestartSessionBody>>,
-) -> Result<(Instance, Option<PendingResume>), axum::response::Response> {
+    approve_initial_launch: bool,
+    restart_claim: Option<Arc<crate::acp::supervisor::RestartRequestGuard>>,
+) -> Result<
+    (
+        Instance,
+        Option<PendingResume>,
+        Option<crate::acp::supervisor::ResumeReservation>,
+    ),
+    axum::response::Response,
+> {
     use crate::process::worker_registry::{self, ResumeAuthority};
     use crate::session::SessionStore;
-    if expected.status != Status::Stopped && !expected.is_idle_dormant() {
-        return Ok((expected, None));
+    let reapprove = if approve_initial_launch {
+        let id = expected.id.clone();
+        tokio::task::spawn_blocking(move || crate::session::initial_launch::pending(&id))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+            .map_err(|error| structured_lifecycle_error(state, error))?
+            .is_some()
+    } else {
+        false
+    };
+    if expected.status != Status::Stopped && !expected.is_idle_dormant() && !reapprove {
+        return Ok((expected, None, None));
     }
     let probe_state = state.clone();
     let probe_profile = expected.source_profile.clone();
@@ -2174,14 +2207,16 @@ async fn begin_structured_resume(
     #[cfg(test)]
     launch_hook_gate::pause(&expected.id, launch_hook_gate::Stage::AfterResumeRetirement).await;
     if restart.is_some() {
-        return Ok((expected, Some(PendingResume { observed_stop })));
+        return Ok((expected, Some(PendingResume { observed_stop }), None));
     }
+    let supervisor = state.acp_supervisor.clone();
     tokio::task::spawn_blocking(move || {
         let _title = crate::session::acquire_session_title_lock(&expected.id)?;
         let _lifecycle = native
             .storage()
             .acquire_instance_lifecycle_lock(&expected.id)?;
-        (&native as &dyn SessionStore).update(|rows, _| {
+        let mut start_reservation = None;
+        let resumed = (&native as &dyn SessionStore).update(|rows, _| {
             let row = rows
                 .iter_mut()
                 .find(|row| row.id == expected.id)
@@ -2193,10 +2228,59 @@ async fn begin_structured_resume(
                 crate::session::LifecycleReservationError::Superseded
             );
             // Retirement above, plus exact row/token comparison, excludes newer stops.
-            worker_registry::admit_resume(&expected.id, ResumeAuthority::Explicit, &observed_stop)?;
-            row.resume_structured_after_retirement(expected.lifecycle_generation)?;
-            Ok((row.clone(), None))
-        })
+            if reapprove {
+                row.resume_structured_after_retirement(expected.lifecycle_generation)?;
+                let kind = crate::acp::supervisor::ResumeKind::spawn(row.acp_session_id.is_some());
+                start_reservation = Some(tokio::runtime::Handle::current().block_on(async {
+                    if let Some(restart) = &restart_claim {
+                        supervisor
+                            .reserve_for_restart_observing(
+                                &row.id,
+                                kind,
+                                ResumeAuthority::Explicit,
+                                restart,
+                                Some(observed_stop.clone()),
+                            )
+                            .await
+                    } else {
+                        match supervisor
+                            .begin_start_observing(&row.id, kind, Some(observed_stop.clone()))
+                            .await?
+                        {
+                            crate::acp::supervisor::ResumeReservationOutcome::Reserved(
+                                reservation,
+                            ) => Ok(reservation),
+                            crate::acp::supervisor::ResumeReservationOutcome::AlreadyPresent => {
+                                Err(crate::acp::supervisor::SupervisorError::AlreadyRunning(
+                                    row.id.clone(),
+                                ))
+                            }
+                        }
+                    }
+                })?);
+                row.clear_initial_plugins();
+            } else {
+                crate::session::initial_launch::with_resume(
+                    &expected.id,
+                    expected.lifecycle_generation,
+                    || {
+                        worker_registry::admit_resume(
+                            &expected.id,
+                            ResumeAuthority::Explicit,
+                            &observed_stop,
+                        )?;
+                        let generation =
+                            row.resume_structured_after_retirement(expected.lifecycle_generation)?;
+                        Ok(((), generation))
+                    },
+                )?;
+            }
+            Ok(row.clone())
+        })?;
+        if reapprove {
+            supervisor.note_explicit_retry(&expected.id);
+        }
+        Ok((resumed, None, start_reservation))
     })
     .await
     .map_err(anyhow::Error::from)
@@ -4073,20 +4157,17 @@ async fn finish_structured_restart(
                 };
             started.sandbox_info = sandbox_info;
             let prepared = (|| {
-                let reservation =
-                    match tokio::runtime::Handle::current().block_on(supervisor.begin_resume(
-                        &started.id,
-                        crate::acp::supervisor::ResumeKind::Spawn,
-                        crate::process::worker_registry::ResumeAuthority::Explicit,
-                    ))? {
-                        crate::acp::supervisor::ResumeReservationOutcome::Reserved(lease) => lease,
-                        crate::acp::supervisor::ResumeReservationOutcome::AlreadyPresent => {
-                            return Err(crate::acp::supervisor::SupervisorError::AlreadyRunning(
-                                started.id.clone(),
-                            )
-                            .into());
-                        }
-                    };
+                let reservation = tokio::runtime::Handle::current().block_on(async {
+                    if user_requested {
+                        supervisor.reserve_start(&started.id, crate::acp::supervisor::ResumeKind::Spawn).await
+                    } else {
+                        supervisor.reserve_spawn(
+                            &started.id,
+                            crate::acp::supervisor::ResumeKind::Spawn,
+                            crate::process::worker_registry::ResumeAuthority::Explicit,
+                        ).await
+                    }
+                })?;
                 if let Some(carry) = carry {
                     carry.run_for(&mut started)?;
                 }
@@ -4968,15 +5049,20 @@ async fn prepare_agent_session_inner(
     // Failover is excluded: the reaper never picks a stopped or dormant row, so one found here
     // is an owner stop that automatic work must not consume.
     let mut pending_resume = None;
-    if instance.is_structured()
-        && matches!(restart_origin, RestartOrigin::Explicit)
-        && (instance.status == Status::Stopped || instance.is_idle_dormant())
-    {
-        (instance, pending_resume) =
-            match begin_structured_resume(&state, instance, restart.clone()).await {
-                Ok(resumed) => resumed,
-                Err(response) => return response,
-            };
+    if instance.is_structured() && matches!(restart_origin, RestartOrigin::Explicit) {
+        let approve_initial_launch = restart.is_none() && preparation == AgentPreparation::Start;
+        (instance, pending_resume) = match begin_structured_resume(
+            &state,
+            instance,
+            restart.clone(),
+            approve_initial_launch,
+            None,
+        )
+        .await
+        {
+            Ok((row, pending, _)) => (row, pending),
+            Err(response) => return response,
+        };
     }
     let structured = instance.is_structured();
     if structured && restart.is_some() {
@@ -5065,6 +5151,8 @@ async fn prepare_agent_session_inner(
         .or(expected_generation);
     let worker_restart = restart.clone();
     let explicit_restart = matches!(restart_origin, RestartOrigin::Explicit);
+    // Start and Restart approve a new first-start setup; Ensure, which opens a pane, does not.
+    let explicit_start = explicit_restart && preparation != AgentPreparation::Ensure;
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
     let worker_send = send_admission.clone();
@@ -5451,6 +5539,13 @@ async fn prepare_agent_session_inner(
                         &profile,
                         expected_terminal_profile.as_deref(),
                     )?;
+                    if !explicit_start {
+                        crate::session::initial_launch::check(
+                            &row.id,
+                            row.lifecycle_generation,
+                            None,
+                        )?;
+                    }
                     restart_before = Some(Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
                     admit_restart(
@@ -5500,6 +5595,10 @@ async fn prepare_agent_session_inner(
                     revival = target;
                 }
                 crate::session::config::enforce_sandbox(row.is_sandboxed())?;
+                if !explicit_start {
+                    // Refused before the reservation, so the row stays as it is.
+                    crate::session::initial_launch::check(&row.id, row.lifecycle_generation, None)?;
+                }
                 let generation = row.try_acquire_lifecycle_reservation(
                     LifecycleOperation::Launch,
                     Instance::LIFECYCLE_RESERVATION_TTL,
@@ -5510,6 +5609,7 @@ async fn prepare_agent_session_inner(
                 row.last_error.clear();
                 row.last_error_evidence = None;
                 if row.is_structured() {
+                    // The reconciler launches this one, so the approval ends here.
                     row.status = Status::Idle;
                     row.release_lifecycle_reservation_if_owned(
                         LifecycleOperation::Launch,
@@ -5569,6 +5669,9 @@ async fn prepare_agent_session_inner(
                 &started.id,
                 launch_hook_gate::Stage::BeforeSandboxRetirement,
             ));
+        }
+        if explicit_start {
+            started.clear_initial_plugins();
         }
         let reservation = match started.prepare_reserved_launch_hooks(
             store,
@@ -5713,9 +5816,17 @@ async fn prepare_agent_session_inner(
                             if let Some(target) = &imported {
                                 target.check(&native, row, generation)?;
                             }
+                            if explicit_start {
+                                crate::session::initial_launch::explicit_start(&row.id)?;
+                            }
                             Ok(())
                         },
                     ).map(|outcome| (outcome, None))
+                } else if explicit_start {
+                    started.finish_reserved_launch_with_receipt(
+                        &native, size, options, reservation, hooks,
+                        |row| crate::session::initial_launch::explicit_start(&row.id),
+                    )
                 } else {
                     started.finish_reserved_launch(&native, size, options, reservation, hooks)
                         .map(|outcome| (outcome, None))
@@ -5965,6 +6076,15 @@ async fn prepare_agent_session_inner(
                     ApiErrorCode::StartFailed,
                     refusal.to_string(),
                 )
+            } else if let Some(refusal) =
+                crate::server::session_spawn::initial_launch_refusal(&error)
+            {
+                use crate::session::initial_launch::Refused;
+                let code = match refusal {
+                    Refused::ChangedSetup => ApiErrorCode::PluginsChanged,
+                    Refused::Unreadable { .. } => ApiErrorCode::StartFailed,
+                };
+                crate::server::api::api_error_with_code_header(code, refusal.to_string())
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()
             {
