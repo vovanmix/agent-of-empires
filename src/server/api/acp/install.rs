@@ -353,22 +353,28 @@ impl NpmInstall {
 
 /// The `exec` options that give a command the launch's directory, from which a relative PATH entry
 /// resolves, and the PATH the sandbox environment sets, when it sets one.
-fn launch_options(instance: &crate::session::Instance) -> Vec<String> {
+async fn launch_options(instance: &crate::session::Instance) -> Vec<String> {
     use crate::session::environment::{collect_environment, resolved_sandbox_config};
-    let Some(sandbox) = instance.sandbox_info.as_ref() else {
-        return Vec::new();
-    };
-    let config = resolved_sandbox_config(&instance.source_profile, instance.repo_config_path());
-    let path = collect_environment(&config, sandbox)
-        .iter()
-        .find(|entry| entry.key() == "PATH")
-        .map(|entry| format!("PATH={}", entry.value()));
-    // Without a pinned workdir, `exec` starts in the container's own, which the launch reads too.
-    let workdir = sandbox.container_workdir.clone().into_iter();
-    workdir
-        .flat_map(|dir| ["-w".to_string(), dir])
-        .chain(path.into_iter().flat_map(|path| ["-e".to_string(), path]))
-        .collect()
+    let mut instance = instance.clone();
+    tokio::task::spawn_blocking(move || {
+        // As a restart does, so the live container's directory outranks a stale pin.
+        instance.adopt_live_container_workdir();
+        let workdir = instance.container_workdir();
+        let Some(sandbox) = instance.sandbox_info.as_ref() else {
+            return Vec::new();
+        };
+        let config = resolved_sandbox_config(&instance.source_profile, instance.repo_config_path());
+        let path = collect_environment(&config, sandbox)
+            .iter()
+            .find(|entry| entry.key() == "PATH")
+            .map(|entry| format!("PATH={}", entry.value()));
+        ["-w".to_string(), workdir]
+            .into_iter()
+            .chain(path.into_iter().flat_map(|path| ["-e".to_string(), path]))
+            .collect()
+    })
+    .await
+    .expect("reading the launch options panicked")
 }
 
 /// `<runtime> exec` of `command` in the session's container, with the launch's `options`.
@@ -398,7 +404,7 @@ async fn launch_unchanged(
     let Some(instance) = instance else {
         return false;
     };
-    launch_options(&instance) == options
+    launch_options(&instance).await == options
         && matches!(session_adapter(state, &instance).await.1, Ok(current) if current == *resolved)
 }
 
@@ -650,6 +656,11 @@ pub async fn agent_install_info(
         Ok(install) => (install, unavailable),
         Err(reason) => (None, Some(reason)),
     };
+    let npm_installable = install.is_some();
+    let container_install_command = match install.filter(|_| instance.is_sandboxed()) {
+        Some(install) => Some(install.by_hand(&id, &launch_options(&instance).await)),
+        None => None,
+    };
     let pinned = owner.filter(|_| !instance.is_sandboxed());
     let managed = pinned.is_some();
     let managed_by = pinned.as_ref().map(managed_block);
@@ -668,14 +679,12 @@ pub async fn agent_install_info(
             .unwrap_or(&agent)
             .to_string(),
         install_command: hint,
-        npm_installable: install.is_some(),
+        npm_installable,
         install_refused,
         install_allowed: install_blocked.is_none(),
         install_blocked,
         sandboxed: instance.is_sandboxed(),
-        container_install_command: install
-            .filter(|_| instance.is_sandboxed())
-            .map(|install| install.by_hand(&id, &launch_options(&instance))),
+        container_install_command,
         doctor_command: pinned
             .filter(|_| managed_by == Some(InstallBlock::AutoInstallOff))
             .map(|adapter| adapter.install_command()),
@@ -841,7 +850,7 @@ pub async fn install_agent(
     };
 
     let installed = if instance.is_sandboxed() {
-        let options = launch_options(&instance);
+        let options = launch_options(&instance).await;
         install_in_container(&state, &instance.id, &options, &install, &resolved).await
     } else {
         install_on_host(&install.package).await
@@ -983,7 +992,7 @@ package_dir = "adapter"
         })
         .unwrap();
         let in_container = format!(
-            "podman exec aoe-sandbox-sandboxe sh -c {} sh claude-agent-acp {}",
+            "podman exec -w /workspace/aoe-install-info aoe-sandbox-sandboxe sh -c {} sh claude-agent-acp {}",
             shell_words::quote(CONTAINER_INSTALL_SCRIPT),
             crate::acp::adapters::pinned_npm_spec("claude-agent-acp").unwrap()
         );
@@ -1068,7 +1077,7 @@ package_dir = "adapter"
         let mut on_path = session("plugin", "zeta", Some("zeta"), true);
         on_path.sandbox_info.as_mut().unwrap().extra_env = Some(vec!["PATH=/opt/bin:/bin".into()]);
         on_path.sandbox_info.as_mut().unwrap().container_workdir = Some("/work".into());
-        let options = launch_options(&on_path);
+        let options = launch_options(&on_path).await;
         assert_eq!(
             exec_argv("plugin", &options, true, &["sh".to_string()])[1..7],
             ["exec", "-i", "-w", "/work", "-e", "PATH=/opt/bin:/bin"]
@@ -1091,7 +1100,7 @@ package_dir = "adapter"
             let script = format!(
                 "#!/bin/sh\ncd '{}'\n\
                  step() {{ [ \"$(cat hold)\" = \"$1\" ] || return 0; : > held; while [ ! -e go ]; do sleep 0.01; done; }}\n\
-                 case \"$*\" in\n'container inspect'*) echo true;;\n\
+                 case \"$*\" in\n*Config.WorkingDir*) ;;\n'container inspect'*) echo true;;\n\
                  'exec -i'*) cat >/dev/null; step npm;;\n\
                  *'npm install -g'*) step npm;;\n\
                  *' timeout 30 '*) echo \"$*\" >> after; step switch;;\n\
@@ -1434,6 +1443,71 @@ allowlist = ["ZZ_KEY"]
             bin.join("node"),
         )
         .unwrap();
+    }
+
+    /// A relative PATH entry resolves from the directory, so both must name the restart's.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_install_runs_in_the_live_directory_a_restart_adopts() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::config::ContainerRuntimeName::Podman
+        })
+        .unwrap();
+        let fake = tempfile::tempdir().unwrap();
+        let live = fake.path().join("live");
+        let stale = fake.path().join("stale");
+        for root in [&live, &stale] {
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            for name in ["npm", "zeta"] {
+                let file = root.join("bin").join(name);
+                std::fs::write(&file, "#!/bin/sh\necho /other/prefix\n").unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let podman = fake.path().join("podman");
+        std::fs::write(&podman, format!("#!/bin/sh\necho '{}'\n", live.display())).unwrap();
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let paths = std::iter::once(fake.path().to_path_buf()).chain(std::env::split_paths(&path));
+        let path = std::env::join_paths(paths).unwrap();
+        let _path = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
+        let mut legacy = crate::session::Instance::new("legacy", "/tmp/aoe-legacy");
+        legacy.sandbox_info = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "image": "i",
+                "container_name": "c",
+                "container_workdir": stale,
+                "extra_env": ["PATH=bin:/usr/bin:/bin"],
+            }))
+            .unwrap(),
+        );
+
+        let options = launch_options(&legacy).await;
+
+        legacy.adopt_live_container_workdir();
+        assert_eq!(legacy.container_workdir(), live.to_string_lossy());
+        let destination = |cwd: &str| {
+            let output = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    concat!(container_prefix!(), r#"printf '%s\n' "$p""#),
+                    "sh",
+                    "zeta",
+                ])
+                .current_dir(cwd)
+                .env("PATH", options[3].strip_prefix("PATH=").unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let installed = destination(&options[1]);
+        assert_eq!(installed, destination(&legacy.container_workdir()));
+        assert_eq!(installed.trim_end(), live.to_string_lossy());
     }
 
     /// The install lands where PATH finds it first, in the layouts sandbox images use.
