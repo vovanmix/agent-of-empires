@@ -879,6 +879,13 @@ async fn run_queued_command(
         &request.request,
         CommandRequest::Session { request, .. } if request.changes_nothing()
     );
+    let attaching_project = matches!(
+        &request.request,
+        CommandRequest::Session {
+            request: SessionRequest::AttachProject(_),
+            ..
+        }
+    );
     let result = if !allowed {
         Err(CommandFailure::Rejected(
             "Request not submitted: runtime permission changed or continuation was cancelled"
@@ -1056,6 +1063,12 @@ async fn run_queued_command(
             },
         }
         .or_else(|error| match error {
+            crate::daemon::DaemonClientError::Status {
+                code: Some(crate::daemon::ApiErrorCode::SessionChangesUnsaved),
+                ..
+            } if attaching_project => Err(CommandFailure::Rejected(
+                "No project was attached; a pending conversation change could not be saved. Retry once saving works.".into(),
+            )),
             error if changes_nothing => Err(CommandFailure::Rejected(error.to_string())),
             error @ crate::daemon::DaemonClientError::Committed { .. } => {
                 let message = error.to_string();
@@ -3224,6 +3237,47 @@ mod tests {
             }),
             CommandFailure::Rejected(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_change_refuses_attachment_without_quarantining_the_session() {
+        for (code, known) in [("session_changes_unsaved", true), ("internal", false)] {
+            let app = axum::Router::new().fallback(move || async move {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    [(crate::daemon::ERROR_CODE_HEADER, code)],
+                    "private refusal detail",
+                )
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = crate::daemon::DaemonClient::new(
+                &format!("http://{}", listener.local_addr().unwrap()),
+                None,
+            )
+            .unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (mut feed, mut requests) = feed_with_native_lane();
+            feed.submit_request(
+                "session".into(),
+                SessionRequest::AttachProject(crate::daemon::AttachProjectBody {
+                    project: "frontend".into(),
+                    attach_existing_branch: false,
+                    expected_profile: None,
+                }),
+            )
+            .unwrap();
+            run_queued_command(&client, "test", &feed.grant, requests.recv().await.unwrap()).await;
+            let errors = feed.drain_command_errors();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].outcome_unknown, !known);
+            assert_eq!(feed.can_submit("session"), known);
+            if known {
+                assert!(errors[0].message.contains("No project was attached"));
+                assert!(errors[0].message.contains("Retry"));
+                assert!(!errors[0].message.contains("private refusal detail"));
+            }
+            server.abort();
+        }
     }
 
     #[tokio::test]

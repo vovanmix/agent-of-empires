@@ -2337,6 +2337,7 @@ fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
             ApiErrorCode::RuntimeEpochMismatch => "The Daemon changed before the request; no project was attached",
             ApiErrorCode::SessionNotFound => "The selected session no longer exists",
             ApiErrorCode::ReadOnly => "The Daemon is read-only; no project was attached",
+            ApiErrorCode::SessionChangesUnsaved => "No project was attached; a pending conversation change could not be saved. Retry once saving works.",
             ApiErrorCode::CityhallMode | ApiErrorCode::AccessPolicyDenied => "Daemon policy refused project attachment",
             _ => return unknown_add_project_outcome(id),
         },
