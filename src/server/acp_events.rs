@@ -2705,6 +2705,9 @@ async fn persist_assignment(
     if !save {
         return None;
     }
+    #[cfg(test)]
+    let _journaled =
+        pause_kept_change_for_test(&format!("{}#assignment-journaled", frame.session_id)).await;
     // Until the write lands only the event log is sure to hold it, so the next launch or tick
     // reads that. Before the write, which can be refused after its caller was cancelled.
     if let Some(row) = state
@@ -6712,32 +6715,30 @@ mod tests {
         let journal = std::fs::read(journal_path().unwrap()).unwrap();
         let state = restart_on_journal(&journal).await;
         let next = assigned(&id, 2, "next", epoch);
-        let queued = || {
-            let kept = state.unstored_session_changes.lock().unwrap();
-            kept.get(&id).is_some_and(|entry| entry.awaits_only(2))
-        };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut gate = kept_change_gate_for_test(&format!("{id}#assignment-journaled"));
         let mut save = Box::pin(persist_assigned_observation(
             &state,
             &next,
             "next".into(),
             false,
         ));
-        // Not polled again once it is queued, so its save never starts.
-        while !queued() {
-            assert!(std::time::Instant::now() < deadline, "never queued");
-            assert!(futures_util::FutureExt::now_or_never(&mut save).is_none());
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let arrived = tokio::time::timeout(std::time::Duration::from_secs(10), &mut gate.arrived);
+        tokio::select! {
+            arrived = arrived => arrived.expect("never journaled").unwrap(),
+            _ = &mut save => panic!("the assignment finished before the crash point"),
         }
-        let journal = loop {
-            assert!(std::time::Instant::now() < deadline, "never journaled");
-            let journal = std::fs::read_to_string(journal_path().unwrap()).unwrap_or_default();
-            if journal.contains("next") {
-                break journal;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        };
+        assert!(state
+            .unstored_session_changes
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|entry| entry.awaits_only(2)));
+        let journal = std::fs::read_to_string(journal_path().unwrap()).unwrap();
+        assert!(journal.contains("next"));
+
+        // Drop the future without releasing it to start its save.
         drop(save);
+        drop(gate);
         drop(state);
         let disk = test_support::load_instances_from_disk_for_test("default");
         assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
