@@ -2453,11 +2453,13 @@ mod tests {
         create_skill(&app, "s", Some("new")).unwrap();
         let copy = target.join("s");
         let removed = copy.clone();
-        let managed = app.join("skills/s");
+        let managed = std::fs::canonicalize(app.join("skills/s")).unwrap();
+        let (removed_tx, removed_rx) = std::sync::mpsc::channel();
         let outcomes = while_answering(&target.clone(), move || {
             ON_DIGEST.set(Some(Box::new(move |dir| {
                 if dir == managed {
                     std::fs::remove_dir_all(&removed).unwrap();
+                    removed_tx.send(()).unwrap();
                 }
             })));
             let options = SyncOptions {
@@ -2467,6 +2469,9 @@ mod tests {
             sync_skills_into(&target, &app, &["claude-user".into()], &options)
         })
         .unwrap();
+        removed_rx
+            .try_recv()
+            .expect("the source digest hook removed the copy");
         assert_eq!(status_of(&outcomes, "s"), SyncStatus::Conflict);
         assert!(!copy.exists());
     }
