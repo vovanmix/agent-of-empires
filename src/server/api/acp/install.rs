@@ -1503,11 +1503,11 @@ allowlist = ["ZZ_KEY"]
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout).unwrap()
+            std::fs::canonicalize(String::from_utf8(output.stdout).unwrap().trim_end()).unwrap()
         };
         let installed = destination(&options[1]);
         assert_eq!(installed, destination(&legacy.container_workdir()));
-        assert_eq!(installed.trim_end(), live.to_string_lossy());
+        assert_eq!(installed, live.canonicalize().unwrap());
     }
 
     /// The install lands where PATH finds it first, in the layouts sandbox images use.
